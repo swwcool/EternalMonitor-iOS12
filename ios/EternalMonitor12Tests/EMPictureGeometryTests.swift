@@ -20,7 +20,9 @@ final class EMPictureGeometryTests: XCTestCase {
                                        fit: .fill)
         let rect = mapper.contentRect
         XCTAssertEqual(rect.height, 300, accuracy: 0.001)
-        XCTAssertEqual(rect.width, 400 * 1600 / 900, accuracy: 0.01)
+        // Fill keeps the video aspect ratio and grows past the view width.
+        XCTAssertEqual(rect.width, 300 * 1600 / 900, accuracy: 0.01)
+        XCTAssertEqual(rect.minX, (400 - 300 * 1600 / 900) / 2, accuracy: 0.01)
         XCTAssertLessThan(rect.minX, 0)
     }
 
