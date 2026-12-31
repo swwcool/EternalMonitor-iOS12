@@ -58,7 +58,7 @@ final class PointerOverlay {
         var counters = Counters()
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = EMLock(initialState: State())
 
     /// A new session: nothing from the last one applies.
     func reset() {

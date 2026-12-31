@@ -83,9 +83,9 @@ final class VideoDecoder {
         var restartedStream = false
         var reportedStall = false
     }
-    private let hold = OSAllocatedUnfairLock<Hold?>(initialState: nil)
+    private let hold = EMLock<Hold?>(initialState: nil)
     /// When the decoder last put out a picture.
-    private let lastDecodedUs = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
+    private let lastDecodedUs = EMLock<UInt64?>(initialState: nil)
 
     /// What started a hold, for the one line it logs.
     private enum HoldCause {
@@ -181,9 +181,9 @@ final class VideoDecoder {
     private let decodeQueue = DispatchQueue(label: "com.eternal.decode", qos: .userInteractive)
     /// The last submission's `sequence`, shared by every decoder so a new
     /// connection's frames rank after the old one's.
-    private static let submissions = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-    private let queued = OSAllocatedUnfairLock<Int>(initialState: 0)
-    private let inFlight = OSAllocatedUnfairLock<Int>(initialState: 0)
+    private static let submissions = EMLock<UInt64>(initialState: 0)
+    private let queued = EMLock<Int>(initialState: 0)
+    private let inFlight = EMLock<Int>(initialState: 0)
     var decodeDepth: UInt8 { UInt8(clamping: queued.withLock { $0 } + inFlight.withLock { $0 }) }
 
     deinit {
@@ -659,13 +659,13 @@ final class VideoDecoder {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ]
 
+        // iOS 17 exposes the EnableHardwareAcceleratedVideoDecoder constant;
+        // on iOS 12-16 we pass an empty specification so VideoToolbox picks
+        // its default decoder (hardware when available, software fallback).
+        let specification = EMVideoToolboxCompat.decoderSpecification(enableHardware: true) ?? ([:] as CFDictionary)
         let (status, created) = makeSession(
             formatDescription,
-            [
-                // Enable (not Require): hardware on device, silent software fallback in
-                // the simulator — which is what makes the automated E2E possible at all.
-                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true
-            ] as CFDictionary,
+            specification,
             outputAttributes as CFDictionary
         )
 
@@ -685,15 +685,10 @@ final class VideoDecoder {
         let realTimeStatus = VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue!)
         if realTimeStatus != noErr { reportFailure("VideoToolbox real-time property status=\(realTimeStatus)") }
 
-        var usingHardware: Unmanaged<CFTypeRef>?
-        let hardwareStatus = VTSessionCopyProperty(
-            session,
-            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-            allocator: kCFAllocatorDefault,
-            valueOut: &usingHardware
-        )
-        let hardware = (usingHardware?.takeRetainedValue() as? Bool) == true
-        let hardwareKind = hardwareStatus == noErr ? (hardware ? "hardware" : "software") : "unknown"
+        // The hardware-decoder query key is iOS 17+; before that the helper
+        // returns nil and the log reports "unknown" without changing decoding.
+        let hardware = EMVideoToolboxCompat.isUsingHardwareAcceleratedVideoDecoder(session)
+        let hardwareKind = hardware.map { $0 ? "hardware" : "software" } ?? "unknown"
         decompressionSession = session
         recoveryGeneration &+= 1
         beginWaitingForKeyframe(.sessionReplaced)
@@ -705,9 +700,9 @@ final class VideoDecoder {
         let retried = failedSessionAttempts > 0 ? " after \(failedSessionAttempts) failed attempts" : ""
         failedSessionAttempts = 0
         let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
-        onEvent?("VideoToolbox session ready (\(hardwareKind) decoder)\(retried) hardware_query_status=\(hardwareStatus) codec=\(codec) size=\(dimensions.width)x\(dimensions.height)")
+        onEvent?("VideoToolbox session ready (\(hardwareKind) decoder)\(retried) hardware_query_status=\(hardware == nil ? -1 : 0) codec=\(codec) size=\(dimensions.width)x\(dimensions.height)")
         if E2E.enabled {
-            E2E.emit("E2E_DECODER kind=\(hardwareStatus == noErr ? (hardware ? "hw" : "sw") : "unknown")")
+            E2E.emit("E2E_DECODER kind=\(hardware.map { $0 ? "hw" : "sw" } ?? "unknown")")
         }
     }
 
@@ -840,7 +835,7 @@ final class VideoDecoder {
 
         var infoFlags = VTDecodeInfoFlags()
         inFlight.withLock { $0 += 1 }
-        let finished = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let finished = EMLock<Bool>(initialState: false)
         let finish: () -> Void = { [weak self] in
             let first = finished.withLock { value in
                 if value { return false }

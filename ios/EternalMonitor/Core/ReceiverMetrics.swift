@@ -9,7 +9,7 @@ final class ReceiverMetrics {
         var lastDecodeUs: UInt64 = 0
         var lastCaptureUs: UInt64 = 0
     }
-    private let samples = OSAllocatedUnfairLock(initialState: Samples())
+    private let samples = EMLock(initialState: Samples())
 
     func recordDecoded(at now: UInt64, captureUs: UInt64) {
         samples.withLock {

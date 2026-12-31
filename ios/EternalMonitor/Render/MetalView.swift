@@ -1,8 +1,11 @@
+#if !EM_IOS12
 import SwiftUI
+#endif
 import MetalKit
 import CoreVideo
 import os
 
+#if !EM_IOS12
 /// SwiftUI wrapper for MTKView that renders decoded video frames via Metal.
 ///
 /// Draw-on-demand: the view is paused and redraws only when a new decoded
@@ -122,6 +125,7 @@ struct MetalView: UIViewRepresentable {
         }
     }
 }
+#endif
 
 // MARK: - Metal Renderer
 

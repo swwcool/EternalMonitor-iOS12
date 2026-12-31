@@ -17,6 +17,9 @@ settings:
     IPHONEOS_DEPLOYMENT_TARGET: "12.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     DEVELOPMENT_TEAM: ""
+    # Selects the iOS 12 branches in shared core files (v3 transport disabled,
+    # NWPath.UnsatisfiedReason replaced, SwiftUI wrapper excluded).
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "EM_IOS12"
 targets:
   EternalMonitor12:
     type: application
@@ -26,11 +29,27 @@ targets:
       - path: iOS12Compat
         excludes:
           - "Info.plist"
-      # Pure-Foundation core modules included to prove they compile and run
-      # against the iOS 12 SDK. No SwiftUI, no Swift Concurrency, no CryptoKit.
+      # Core modules migrated to iOS 12 (GCD + EMLock + EMLogger + EMNetworkPath
+      # + EMVideoToolboxCompat). Wire format, USB framing and Host protocol are
+      # unchanged. EternalTransportV3/PrivateConnection is excluded by design.
       - path: EternalMonitor/Network/WireProtocol.swift
       - path: EternalMonitor/Network/Talk.swift
       - path: EternalMonitor/Network/EMLinkFramer.swift
+      - path: EternalMonitor/Network/ControlChannel.swift
+      - path: EternalMonitor/Network/UDPReceiver.swift
+      - path: EternalMonitor/Network/MediaLink.swift
+      - path: EternalMonitor/Network/FrameAssembler.swift
+      - path: EternalMonitor/Network/USBListener.swift
+      - path: EternalMonitor/Network/FramedLink.swift
+      - path: EternalMonitor/Decode/VideoDecoder.swift
+      - path: EternalMonitor/Decode/ReferenceContinuity.swift
+      - path: EternalMonitor/Render/MetalView.swift
+      - path: EternalMonitor/Render/PointerOverlay.swift
+      - path: EternalMonitor/Render/Shaders.metal
+      - path: EternalMonitor/Core/ClockEstimator.swift
+      - path: EternalMonitor/Core/ReceiverMetrics.swift
+      - path: EternalMonitor/Core/VersionMismatch.swift
+      - path: EternalMonitor/Proto/FramePacket.swift
     settings:
       base:
         INFOPLIST_FILE: iOS12Compat/Info.plist

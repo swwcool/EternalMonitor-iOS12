@@ -113,7 +113,11 @@ final class UDPReceiver: MediaLink {
                 guard !self.reportedWaiting else { return }
                 self.reportedWaiting = true
                 let path = connection.currentPath
+#if EM_IOS12
+                self.onError?(Self.waitingError(error, path: path))
+#else
                 self.onError?(Self.waitingError(error, status: path?.status, reason: path?.unsatisfiedReason))
+#endif
             case .failed(let error):
                 SupportDiagnostics.shared.record("error", "udp", "Network.framework failed: \(error)")
                 self.onError?(LinkError(.connectionFailed, "UDP connection failed: \(error.localizedDescription)", underlying: error))
@@ -132,12 +136,22 @@ final class UDPReceiver: MediaLink {
     /// What a connection waiting for its path reports: Local Network
     /// denied, or a path that isn't ready. Only a path iPadOS calls
     /// unsatisfied with no usable network is `pathUnsatisfied`.
+#if EM_IOS12
+    static func waitingError(_ error: NWError, path: NWPath?) -> LinkError {
+        let denied = EMNetworkPath.unavailableKind(for: path) == .localNetworkDenied
+        var link = LinkError(denied ? .localNetworkDenied : .pathUnavailable,
+                             "UDP path not ready: \(error.localizedDescription)", underlying: error)
+        link.pathUnsatisfied = EMNetworkPath.isUnsatisfied(path)
+        return link
+    }
+#else
     static func waitingError(_ error: NWError, status: NWPath.Status?, reason: NWPath.UnsatisfiedReason?) -> LinkError {
         var link = LinkError(reason == .localNetworkDenied ? .localNetworkDenied : .pathUnavailable,
                              "UDP path not ready: \(error.localizedDescription)", underlying: error)
         link.pathUnsatisfied = status == .unsatisfied && reason == .notAvailable
         return link
     }
+#endif
 
     private func startBSD(host: String) {
         var hints = addrinfo()

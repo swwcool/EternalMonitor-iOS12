@@ -83,15 +83,20 @@ final class MediaDatagrams {
     var onDatagramReceived: ((Int) -> Void)?
     var onDatagramIgnored: ((String) -> Void)?
     var onAudioPacket: ((AudioHeader, Data) -> Void)?
+#if !EM_IOS12
     /// Takes every datagram first, for a sealed connection. What it opens
     /// goes on to `deliver`.
+    ///
+    /// The iOS 12 target disables the v3 sealed transport (EternalTransportV3
+    /// needs CryptoKit / iOS 13+) and uses the Host-supported v2 path.
     var privateConnection: PrivateConnection?
-    private let acceptedSessionId = OSAllocatedUnfairLock<UInt32>(initialState: 0)
-    private let unknownDatagramCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+#endif
+    private let acceptedSessionId = EMLock<UInt32>(initialState: 0)
+    private let unknownDatagramCount = EMLock<Int>(initialState: 0)
     /// Media for another session was reported for this one. A PC streaming
     /// before its acceptance arrives, or still streaming an old session,
     /// sends it at the frame rate.
-    private let reportedForeignSession = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let reportedForeignSession = EMLock<Bool>(initialState: false)
 
     func setAcceptedSessionId(_ id: UInt32) {
         acceptedSessionId.withLock { $0 = id }
@@ -105,7 +110,12 @@ final class MediaDatagrams {
     }
 
     func handle(_ data: Data) {
+#if EM_IOS12
+        // v3 sealed transport disabled on iOS 12; v2 datagrams go straight in.
+        deliver(data)
+#else
         if let privateConnection { privateConnection.receive(data) } else { deliver(data) }
+#endif
     }
 
     func deliver(_ data: Data) {

@@ -86,11 +86,11 @@ final class FrameAssembler {
         var jitterUs: UInt32 = 0
     }
 
-    let counters = OSAllocatedUnfairLock<Counters>(initialState: Counters())
+    let counters = EMLock<Counters>(initialState: Counters())
     /// Fragments ignored for a fragment count that differs from their
     /// frame's, as an older PC sends, in this assembler's session. Only the
     /// first is logged; the stream summary gives the count. `reset()` keeps it.
-    let mismatchedCountFragments = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let mismatchedCountFragments = EMLock<Int>(initialState: 0)
 
     /// Local support log only, cumulative across this session's epochs.
     struct ExtraRepairs {
@@ -98,7 +98,7 @@ final class FrameAssembler {
         var afterDelivery: UInt64 = 0
         var originalAfterRepair: UInt64 = 0
     }
-    let extraRepairs = OSAllocatedUnfairLock(initialState: ExtraRepairs())
+    let extraRepairs = EMLock(initialState: ExtraRepairs())
 
     /// Only deliveries count. A sequence below the high water mark may
     /// have been abandoned. Keep indices, never the image bytes.

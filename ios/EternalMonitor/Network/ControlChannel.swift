@@ -81,9 +81,9 @@ final class ControlChannel {
 
     /// Client clock (µs) of the last host heartbeat; 0 = none yet. Read by the
     /// ConnectionManager's watchdog.
-    let lastHeartbeatAtUs = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    let lastHeartbeatAtUs = EMLock<UInt64>(initialState: 0)
     /// Latest clock-sync results for latency math and the HUD.
-    let clockSnapshot = OSAllocatedUnfairLock<ClockSnapshot>(initialState: ClockSnapshot())
+    let clockSnapshot = EMLock<ClockSnapshot>(initialState: ClockSnapshot())
 
     struct ClockSnapshot {
         var offsetUs: Int64?
