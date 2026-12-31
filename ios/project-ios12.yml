@@ -1,0 +1,73 @@
+# XcodeGen spec for the isolated iOS 12 compatibility target.
+#
+# The shipping app in project.yml is still iOS 17 + SwiftUI + Swift Concurrency
+# and is not compiled here. This spec builds a minimal UIKit target that only
+# depends on iOS 12-compatible system frameworks, so GitHub Actions can verify
+# the toolchain, the iOS 12 deployment target and the compatibility components
+# without touching the 40 SwiftUI files.
+name: EternalMonitor12
+options:
+  bundleIdPrefix: com.eternal
+  deploymentTarget:
+    iOS: "12.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "12.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    DEVELOPMENT_TEAM: ""
+targets:
+  EternalMonitor12:
+    type: application
+    platform: iOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: iOS12Compat
+        excludes:
+          - "Info.plist"
+      # Pure-Foundation core modules included to prove they compile and run
+      # against the iOS 12 SDK. No SwiftUI, no Swift Concurrency, no CryptoKit.
+      - path: EternalMonitor/Network/WireProtocol.swift
+      - path: EternalMonitor/Network/EMLinkFramer.swift
+    settings:
+      base:
+        INFOPLIST_FILE: iOS12Compat/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.eternal.monitor.ios12compat
+        PRODUCT_NAME: EternalMonitor12
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "12.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: "NO"
+  EternalMonitor12Tests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: EternalMonitor12Tests
+    dependencies:
+      - target: EternalMonitor12
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+        PRODUCT_BUNDLE_IDENTIFIER: com.eternal.monitor.ios12compat.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/EternalMonitor12.app/EternalMonitor12"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "12.0"
+schemes:
+  EternalMonitor12:
+    build:
+      targets:
+        EternalMonitor12: all
+        EternalMonitor12Tests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - EternalMonitor12Tests
+    archive:
+      config: Release
