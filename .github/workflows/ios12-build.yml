@@ -22,7 +22,9 @@ jobs:
     name: iOS 12 arm64 Release (unsigned)
     # Only the ios12-compatibility branch may run this workflow.
     if: github.ref_name == 'ios12-compatibility'
-    runs-on: macos-15
+    # macos-15-intel (x86_64): the arm64 macos-15 pool left the job queued for
+    # 15 minutes without a runner ("not acquired by Runner of type hosted").
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       XCODE_APP: /Applications/Xcode_16.4.app
@@ -38,6 +40,12 @@ jobs:
           mkdir -p "$LOG_DIR"
           if [ -d "$XCODE_APP/Contents/Developer" ]; then
             sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          else
+            # Pick the newest Xcode 16.x installed on the runner image.
+            CANDIDATE=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+            if [ -n "$CANDIDATE" ] && [ -d "$CANDIDATE/Contents/Developer" ]; then
+              sudo xcode-select -s "$CANDIDATE/Contents/Developer"
+            fi
           fi
           {
             echo "=== Installed Xcode bundles ==="
