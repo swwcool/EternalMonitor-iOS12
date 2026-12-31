@@ -29,6 +29,7 @@ targets:
       # Pure-Foundation core modules included to prove they compile and run
       # against the iOS 12 SDK. No SwiftUI, no Swift Concurrency, no CryptoKit.
       - path: EternalMonitor/Network/WireProtocol.swift
+      - path: EternalMonitor/Network/Talk.swift
       - path: EternalMonitor/Network/EMLinkFramer.swift
     settings:
       base:
