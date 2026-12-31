@@ -434,7 +434,14 @@ final class MetalRenderer {
         }
 
         let matrixIndex: UInt32
-        if let attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil),
+        // CVBufferCopyAttachment is iOS 15+; iOS 12 uses CVBufferGetAttachment.
+        let attachment: CFTypeRef?
+        if #available(iOS 15.0, *) {
+            attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil)
+        } else {
+            attachment = CVBufferGetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil)?.takeUnretainedValue()
+        }
+        if let attachment,
            CFGetTypeID(attachment) == CFStringGetTypeID(),
            (attachment as! CFString) == kCVImageBufferYCbCrMatrix_ITU_R_601_4 {
             matrixIndex = 1
