@@ -62,6 +62,9 @@ final class EMConnectionController {
 
     var onStateChange: ((State) -> Void)?
     var onUSBStateChange: ((USBState) -> Void)?
+    /// Called on the main queue when the Host reports a new StreamConfig
+    /// (e.g. after a display resize or encoder change mid-session).
+    var onStreamConfigChange: ((StreamConfig) -> Void)?
 
     let frameSlot = FrameSlot()
     let pointerOverlay = PointerOverlay()
@@ -91,6 +94,8 @@ final class EMConnectionController {
     private var fpsSampleAt: CFTimeInterval = 0
     private var fpsSessionStart: CFTimeInterval = 0
     private var downgradedInSession = false
+    /// Quality mode sent in the current/last HELLO2 (for logs and fallback).
+    private var negotiatedQuality: EMQualityMode = .ultra
 
     private let metrics = ReceiverMetrics()
 
@@ -150,7 +155,7 @@ final class EMConnectionController {
         lastWifiPort = port
         disconnect(notify: false)
         publish(.connecting("正在连接 \(trimmed):\(port)…"))
-        SupportDiagnostics.shared.record("info", "conn", "connect host=\(trimmed) port=\(port) quality=\(EMQualityMode.current.displayName)")
+        SupportDiagnostics.shared.record("info", "conn", "time=\(Self.logTime()) transport=wifi connect host=\(trimmed) port=\(port) quality=\(EMQualityMode.current.displayName) requested=\(EMQualityMode.current.detail)")
 
         let receiver = UDPReceiver(port: port, backend: .bsd)
         attach(link: receiver, isUSB: false)
@@ -285,6 +290,8 @@ final class EMConnectionController {
     /// Wire one media link (UDP on Wi-Fi, EMLINK-framed TCP tunnel on USB)
     /// into the shared ControlChannel / FrameAssembler / VideoDecoder chain.
     private func attach(link: MediaLink, isUSB: Bool) {
+        let requestedQuality = EMQualityMode.current
+        negotiatedQuality = requestedQuality
         let assembler = FrameAssembler()
         let decoder = VideoDecoder()
         let pointer = pointerOverlay
@@ -310,8 +317,11 @@ final class EMConnectionController {
         }
         link.onListenerReady = { [weak self, weak link, weak channel] actualPort in
             guard let self, let link, self.link === link else { return }
-            SupportDiagnostics.shared.record("info", tag, "local port \(actualPort); starting HELLO2")
-            channel?.startHandshake(listenPort: actualPort, identity: Self.makeIdentity(isUSB: isUSB, quality: EMQualityMode.current))
+            SupportDiagnostics.shared.record(
+                "info", tag,
+                "time=\(Self.logTime()) transport=\(tag) local_port=\(actualPort) quality=\(requestedQuality.displayName) requested=\(requestedQuality.detail) starting HELLO2"
+            )
+            channel?.startHandshake(listenPort: actualPort, identity: Self.makeIdentity(isUSB: isUSB, quality: requestedQuality))
         }
         link.onControlDatagram = { [weak channel] data in
             channel?.handleControl(data)
@@ -354,7 +364,15 @@ final class EMConnectionController {
             assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, info.streamConfig.fps))
             link?.setAcceptedSessionId(info.sessionId)
             self?.streamConfig = info.streamConfig
-            SupportDiagnostics.shared.record("info", "ctrl", "session \(info.sessionId) with \(info.hostName) fps=\(info.streamConfig.fps) codec=\(info.streamConfig.codec)")
+            let negotiated = "\(info.streamConfig.width)x\(info.streamConfig.height)"
+            SupportDiagnostics.shared.record(
+                "info", "ctrl",
+                "time=\(Self.logTime()) transport=\(tag) event=session_established session=\(info.sessionId) host=\(info.hostName) quality=\(requestedQuality.displayName) requested=\(requestedQuality.detail) negotiated=\(negotiated) fps=\(info.streamConfig.fps) codec=\(info.streamConfig.codec) bitrate=\(info.streamConfig.bitrateBps)"
+            )
+            Self.logResolutionMatch(
+                transport: tag, negotiated: info.streamConfig, requested: requestedQuality,
+                context: "session_established"
+            )
             self?.publish(.connected(host: info.hostName, fps: info.streamConfig.fps))
             if isUSB {
                 self?.publishUSB(.connected(host: info.hostName, fps: info.streamConfig.fps))
@@ -364,6 +382,14 @@ final class EMConnectionController {
         channel.onStreamConfig = { [weak self, weak assembler] config in
             assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, config.fps))
             self?.streamConfig = config
+            SupportDiagnostics.shared.record(
+                "info", "ctrl",
+                "time=\(Self.logTime()) transport=\(tag) event=stream_config_changed negotiated=\(config.width)x\(config.height) fps=\(config.fps) codec=\(config.codec) bitrate=\(config.bitrateBps)"
+            )
+            Self.logResolutionMatch(transport: tag, negotiated: config, requested: requestedQuality, context: "stream_config_changed")
+            DispatchQueue.main.async { [weak self] in
+                self?.onStreamConfigChange?(config)
+            }
         }
         channel.onPCNotStreaming = { [weak self] _, _ in
             self?.publish(.connecting("已找到电脑，等待它开始串流…"))
@@ -378,7 +404,7 @@ final class EMConnectionController {
             fail("电脑结束了会话 (reason=\(reason.rawValue))")
         }
         channel.onDiagnostic = { message in
-            SupportDiagnostics.shared.record("info", "ctrl", message)
+            SupportDiagnostics.shared.record("info", "ctrl", "transport=\(tag) \(message)")
         }
 
         assembler.onFrameAssembled = { [weak decoder, weak assembler, weak channel] data, seq, captureTsUs, isKeyframe in
@@ -404,8 +430,8 @@ final class EMConnectionController {
         assembler.rttUs = { [weak channel] in
             channel?.clockSnapshot.withLock { $0.rttUs } ?? 10_000
         }
-        assembler.onDiagnostic = { message in SupportDiagnostics.shared.record("info", "assembly", message) }
-        assembler.onInfo = { message in SupportDiagnostics.shared.record("info", "assembly", message) }
+        assembler.onDiagnostic = { message in SupportDiagnostics.shared.record("info", "assembly", "transport=\(tag) \(message)") }
+        assembler.onInfo = { message in SupportDiagnostics.shared.record("info", "assembly", "transport=\(tag) \(message)") }
 
         decoder.onFrameDecoded = { [weak self] pixelBuffer, timestampUs, sequence in
             guard let self else { return }
@@ -422,8 +448,8 @@ final class EMConnectionController {
         decoder.onStalled = {
             fail("画面停滞超过 5 秒，请重新连接")
         }
-        decoder.onEvent = { message in SupportDiagnostics.shared.record("info", "decode", message) }
-        decoder.onFailure = { message in SupportDiagnostics.shared.record("error", "decode", message) }
+        decoder.onEvent = { message in SupportDiagnostics.shared.record("info", "decode", "transport=\(tag) \(message)") }
+        decoder.onFailure = { message in SupportDiagnostics.shared.record("error", "decode", "transport=\(tag) \(message)") }
 
         channel.reportProvider = { [weak self, weak assembler, weak decoder, weak channel] in
             guard let self else { return ReceiverReport() }
@@ -435,6 +461,44 @@ final class EMConnectionController {
             )
             report.pointerShapeId = channel?.pointer?.completeShapeId ?? 0
             return report
+        }
+    }
+
+    // MARK: - Diagnostics helpers
+
+    private var transportTag: String {
+        switch activeTransport {
+        case .usb: return "usb"
+        case .wifi: return "wifi"
+        case .none: return "none"
+        }
+    }
+
+    private static func logTime(_ date: Date = Date()) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    /// Logs whether the Host's negotiated stream size matches the requested
+    /// quality mode. A mismatch is how a failed virtual display (Host falls
+    /// back to mirroring the primary display) or a clamp shows up in logs.
+    private static func logResolutionMatch(
+        transport: String,
+        negotiated config: StreamConfig,
+        requested quality: EMQualityMode,
+        context: String
+    ) {
+        let matches = config.width == quality.width && config.height == quality.height
+        let verdict = matches ? "match" : "mismatch"
+        let message = "time=\(logTime()) transport=\(transport) event=resolution_\(verdict) context=\(context) requested=\(quality.width)x\(quality.height) negotiated=\(config.width)x\(config.height) fps=\(config.fps)"
+        if matches {
+            SupportDiagnostics.shared.record("info", "quality", message)
+        } else {
+            SupportDiagnostics.shared.record(
+                "warning", "quality",
+                message + " note=Host may have fallen back to primary display mirror or clamped the virtual display size"
+            )
         }
     }
 
@@ -478,20 +542,33 @@ final class EMConnectionController {
         let fps = Double(delta) / elapsed
         fpsSampleFrames = frames
         fpsSampleAt = now
+        let tag = transportTag
+        let negotiated = streamConfig.map { "\($0.width)x\($0.height)" } ?? "unknown"
+        SupportDiagnostics.shared.record(
+            "info", "fps",
+            "time=\(Self.logTime()) transport=\(tag) quality=\(negotiatedQuality.displayName) requested=\(negotiatedQuality.detail) negotiated=\(negotiated) decoded_fps=\(String(format: "%.1f", fps)) frames=\(delta) window=\(String(format: "%.1f", elapsed))s"
+        )
         guard now - fpsSessionStart >= 8,
               !downgradedInSession,
               fps < 12,
               let lower = EMQualityMode.current.nextLower else { return }
         downgradedInSession = true
+        let beforeQuality = negotiatedQuality
         EMQualityMode.current = lower
         SupportDiagnostics.shared.record(
             "warning", "quality",
-            "decoded fps \(Int(fps)) below 12; downgrading to \(lower.displayName) and reconnecting"
+            "time=\(Self.logTime()) event=auto_downgrade transport=\(tag) reason=decoded_fps_below_threshold measured_fps=\(String(format: "%.1f", fps)) threshold=12 window=\(String(format: "%.1f", elapsed))s session_age=\(String(format: "%.1f", now - fpsSessionStart))s before_quality=\(beforeQuality.displayName) before_resolution=\(negotiated) after_quality=\(lower.displayName) after_resolution=\(lower.detail)"
         )
         autoDowngrade(to: lower)
     }
 
     private func autoDowngrade(to mode: EMQualityMode) {
+        let tag = transportTag
+        let reconnectMode = tag == "usb" ? "wait_for_host_redial" : "reconnect_wifi"
+        SupportDiagnostics.shared.record(
+            "info", "quality",
+            "time=\(Self.logTime()) event=auto_downgrade_reconnect transport=\(tag) target=\(mode.displayName) mode=\(reconnectMode)"
+        )
         stopFPSMonitor()
         let message = "帧率偏低，画质已降为 \(mode.displayName)"
         if activeTransport == .wifi, let host = lastWifiHost {

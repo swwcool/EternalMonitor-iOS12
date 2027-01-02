@@ -22,12 +22,14 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
     private let qualityControl = UISegmentedControl(items: EMQualityMode.allCases.map { $0.title as Any })
     private let qualityHintLabel = UILabel()
     private let fullscreenButton = UIButton(type: .system)
+    private let logButton = UIButton(type: .system)
 
     // Immersive overlay control bar.
     private let overlayBar = UIView()
     private let overlayTransportLabel = UILabel()
     private let overlayDetailLabel = UILabel()
     private let overlayExitButton = UIButton(type: .system)
+    private let overlayLogButton = UIButton(type: .system)
     private let overlayDisconnectButton = UIButton(type: .system)
 
     private let controller = EMConnectionController()
@@ -192,9 +194,15 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         fullscreenButton.isHidden = true
         fullscreenButton.translatesAutoresizingMaskIntoConstraints = false
 
+        logButton.setTitle("诊断日志", for: .normal)
+        logButton.setTitleColor(UIColor(white: 0.75, alpha: 1), for: .normal)
+        logButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        logButton.addTarget(self, action: #selector(logTapped), for: .touchUpInside)
+        logButton.translatesAutoresizingMaskIntoConstraints = false
+
         [statusLabel, hostField, scanButton, connectButton, discoveredLabel,
          usbStatusLabel, usbButton, qualityTitleLabel, qualityControl,
-         qualityHintLabel, fullscreenButton].forEach { setupPanel.addSubview($0) }
+         qualityHintLabel, fullscreenButton, logButton].forEach { setupPanel.addSubview($0) }
 
         let guide = setupPanel.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
@@ -247,6 +255,10 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             fullscreenButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
             fullscreenButton.heightAnchor.constraint(equalToConstant: 32),
 
+            logButton.centerYAnchor.constraint(equalTo: fullscreenButton.centerYAnchor),
+            logButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
+            logButton.heightAnchor.constraint(equalToConstant: 32),
+
             setupPanel.bottomAnchor.constraint(equalTo: fullscreenButton.bottomAnchor, constant: 10)
         ])
     }
@@ -275,12 +287,17 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         overlayExitButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
         overlayExitButton.addTarget(self, action: #selector(overlayExitTapped), for: .touchUpInside)
 
+        overlayLogButton.setTitle("日志", for: .normal)
+        overlayLogButton.setTitleColor(UIColor(white: 0.78, alpha: 1), for: .normal)
+        overlayLogButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        overlayLogButton.addTarget(self, action: #selector(overlayLogTapped), for: .touchUpInside)
+
         overlayDisconnectButton.setTitle("断开连接", for: .normal)
         overlayDisconnectButton.setTitleColor(UIColor(red: 1.0, green: 0.45, blue: 0.42, alpha: 1), for: .normal)
         overlayDisconnectButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
         overlayDisconnectButton.addTarget(self, action: #selector(overlayDisconnectTapped), for: .touchUpInside)
 
-        let row1 = UIStackView(arrangedSubviews: [overlayTransportLabel, overlayExitButton])
+        let row1 = UIStackView(arrangedSubviews: [overlayTransportLabel, overlayLogButton, overlayExitButton])
         row1.axis = .horizontal
         row1.alignment = .center
         row1.spacing = 10
@@ -330,7 +347,11 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
                 }
                 self.fullscreenButton.isHidden = true
             case .connected(let host, let fps):
-                self.statusLabel.text = "已连接 \(host) · H.264 · 请求 \(fps) fps"
+                if let config = self.controller.streamConfig {
+                    self.statusLabel.text = "已连接 \(host) · Host 协商 \(config.width)×\(config.height) · H.264 · \(fps) fps"
+                } else {
+                    self.statusLabel.text = "已连接 \(host) · 等待 Host 协商分辨率 · H.264 · \(fps) fps"
+                }
                 self.connectButton.setTitle("断开", for: .normal)
                 if self.userExitedFullscreen {
                     self.fullscreenButton.isHidden = false
@@ -372,6 +393,15 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             case .failed(let message):
                 self.usbStatusLabel.text = "USB 连接失败: \(message)"
                 self.usbButton.setTitle("USB 连接", for: .normal)
+            }
+            if self.isImmersive {
+                self.updateOverlayText()
+            }
+        }
+        controller.onStreamConfigChange = { [weak self] config in
+            guard let self else { return }
+            if case .connected(let host, let fps) = self.controller.state {
+                self.statusLabel.text = "已连接 \(host) · Host 协商 \(config.width)×\(config.height) · H.264 · \(fps) fps"
             }
             if self.isImmersive {
                 self.updateOverlayText()
@@ -474,9 +504,9 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         case .connected(let host, let fps):
             parts.append(host)
             if let config = controller.streamConfig {
-                parts.append("\(config.width)×\(config.height)")
+                parts.append("Host 协商 \(config.width)×\(config.height)")
             } else {
-                parts.append(EMQualityMode.current.detail)
+                parts.append("等待 Host 协商分辨率")
             }
             parts.append("\(fps) fps")
             parts.append("H.264")
@@ -488,6 +518,20 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             parts.append(message)
         }
         overlayDetailLabel.text = parts.joined(separator: " · ")
+    }
+
+    @objc private func logTapped() {
+        presentLogViewer()
+    }
+
+    @objc private func overlayLogTapped() {
+        presentLogViewer()
+        scheduleOverlayHide()
+    }
+
+    private func presentLogViewer() {
+        let nav = UINavigationController(rootViewController: EMLogViewController())
+        present(nav, animated: true)
     }
 
     @objc private func overlayExitTapped() {

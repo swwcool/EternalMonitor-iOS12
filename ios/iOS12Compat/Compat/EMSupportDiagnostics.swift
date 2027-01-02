@@ -45,10 +45,21 @@ final class SupportDiagnostics {
         }
     }
 
-    /// Recent log lines, oldest first. Used by the UI and tests.
+    /// Recent log lines, oldest first, each prefixed with local time.
+    /// Used by the in-app diagnostics viewer and tests.
     func recentLines(limit: Int = 200) -> [String] {
         let entries = lock.withLock { Array($0.suffix(max(0, limit))) }
-        return entries.map { "\($0.level) [\($0.category)] \($0.message)" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return entries.map { entry in
+            let time = formatter.string(from: Date(timeIntervalSince1970: entry.time))
+            return "\(time) \(entry.level) [\(entry.category)] \(entry.message)"
+        }
+    }
+
+    /// All recent lines joined for display in the in-app log viewer.
+    func recentText(limit: Int = 500) -> String {
+        recentLines(limit: limit).joined(separator: "\n")
     }
 
     /// Mirrors the original static method used when a HELLO_ACK names the PC.
