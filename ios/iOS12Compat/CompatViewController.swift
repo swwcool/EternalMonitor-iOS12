@@ -60,6 +60,12 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
     private var lastAppliedFPS = EMSettings.frameRate
     private var lastAppliedPicture = EMSettings.pictureQuality
     private var didAutoConnect = false
+    /// Unit tests run inside the app (TEST_HOST); auto-listen/auto-connect
+    /// must not bind port 9877 or dial hosts during tests.
+    private let isRunningTests: Bool = {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }()
 
     deinit {
         overlayHideWork?.cancel()
@@ -484,6 +490,8 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         if !initial, qualityChanged, controller.activeTransport != .none {
             controller.noteManualQualityChange()
         }
+
+        guard !isRunningTests else { return }
 
         // USB auto listen: start at launch/foreground when enabled; stop only
         // when idle (never tear down an active USB session from here).
