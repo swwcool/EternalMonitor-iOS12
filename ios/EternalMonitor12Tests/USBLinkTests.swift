@@ -8,14 +8,43 @@ import Network
 /// EMLINK framing; they do not replace iPad mini 2 device verification.
 final class USBLinkTests: XCTestCase {
     private var listener: USBListener?
+    private var connections: [NWConnection] = []
+    private var links: [FramedLink] = []
+    private var controllers: [EMConnectionController] = []
 
     override func tearDown() {
+        controllers.forEach { $0.stopUSB() }
+        controllers.removeAll()
+        links.forEach { $0.stop() }
+        links.removeAll()
+        connections.forEach { $0.cancel() }
+        connections.removeAll()
+        listener?.onState = nil
+        listener?.onAccepted = nil
         listener?.stop()
         listener = nil
         super.tearDown()
     }
 
     // MARK: - Helpers
+
+    @discardableResult
+    private func track(_ connection: NWConnection) -> NWConnection {
+        connections.append(connection)
+        return connection
+    }
+
+    @discardableResult
+    private func track(_ link: FramedLink) -> FramedLink {
+        links.append(link)
+        return link
+    }
+
+    @discardableResult
+    private func track(_ controller: EMConnectionController) -> EMConnectionController {
+        controllers.append(controller)
+        return controller
+    }
 
     private func startListener(onAccepted: ((FramedLink) -> Void)? = nil) -> USBListener {
         let listener = USBListener(port: 9877)
@@ -43,7 +72,7 @@ final class USBLinkTests: XCTestCase {
         }
         connection.start(queue: DispatchQueue(label: "usb.test.client"))
         wait(for: [ready], timeout: 5)
-        return connection
+        return track(connection)
     }
 
     private func makeUSBHello2Datagram(nonce: UInt32 = 0xA1B2_C3D4) -> (Hello2, Data) {
@@ -83,6 +112,7 @@ final class USBLinkTests: XCTestCase {
         }
         listener.start()
         wait(for: [ready], timeout: 5)
+        listener.onState = nil
         listener.stop()
     }
 
@@ -94,7 +124,6 @@ final class USBLinkTests: XCTestCase {
         _ = startListener { _ in accepted.fulfill() }
 
         let connection = connectLoopback()
-        addTeardownBlock { connection.cancel() }
         connection.send(content: Data(repeating: 0x00, count: 8), completion: .contentProcessed { _ in })
 
         wait(for: [accepted], timeout: 1.5)
@@ -111,7 +140,6 @@ final class USBLinkTests: XCTestCase {
         }
 
         let connection = connectLoopback()
-        addTeardownBlock { connection.cancel() }
         connection.send(content: EMLinkFramer.preamble, completion: .contentProcessed { _ in })
         wait(for: [accepted], timeout: 5)
 
@@ -119,7 +147,7 @@ final class USBLinkTests: XCTestCase {
             XCTFail("No FramedLink accepted")
             return
         }
-        addTeardownBlock { link.stop() }
+        track(link)
 
         let established = expectation(description: "connection established")
         let ready = expectation(description: "listener ready on 9877")
@@ -145,7 +173,6 @@ final class USBLinkTests: XCTestCase {
         }
 
         let connection = connectLoopback()
-        addTeardownBlock { connection.cancel() }
 
         let (_, helloDatagram) = makeUSBHello2Datagram()
         let framed = try EMLinkFramer.encode(helloDatagram)
@@ -160,7 +187,7 @@ final class USBLinkTests: XCTestCase {
             XCTFail("No FramedLink accepted")
             return
         }
-        addTeardownBlock { link.stop() }
+        track(link)
 
         let control = expectation(description: "HELLO2 control datagram delivered")
         link.onControlDatagram = { data in
@@ -255,8 +282,7 @@ final class USBLinkTests: XCTestCase {
     // MARK: - Controller USB lifecycle
 
     func testControllerUSBListenerStartsAndStops() {
-        let controller = EMConnectionController()
-        addTeardownBlock { controller.stopUSB() }
+        let controller = track(EMConnectionController())
 
         let waiting = expectation(description: "USB waiting for host")
         controller.onUSBStateChange = { state in
@@ -286,8 +312,7 @@ final class USBLinkTests: XCTestCase {
     }
 
     func testControllerAcceptsUSBLinkAndSendsEMLinkFramedHello2() throws {
-        let controller = EMConnectionController()
-        addTeardownBlock { controller.stopUSB() }
+        let controller = track(EMConnectionController())
 
         let waiting = expectation(description: "USB waiting")
         controller.onUSBStateChange = { state in
@@ -304,7 +329,6 @@ final class USBLinkTests: XCTestCase {
         }
 
         let connection = connectLoopback()
-        addTeardownBlock { connection.cancel() }
 
         var framer = EMLinkFramer(expectsPreamble: false)
         let received = expectation(description: "HELLO2 frame received from controller")
