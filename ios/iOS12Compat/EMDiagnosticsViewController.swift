@@ -102,16 +102,28 @@ final class EMDiagnosticsViewController: UIViewController {
         version.numberOfLines = 0
         stack.addArrangedSubview(version)
 
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
+        startRefreshTimer()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        startRefreshTimer()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         timer?.invalidate()
         timer = nil
+    }
+
+    /// Starts the 1 s refresh if needed; restarts it after returning from the
+    /// log viewer (viewWillDisappear stopped it).
+    private func startRefreshTimer() {
+        refresh()
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { EMSettings.orientation.mask }

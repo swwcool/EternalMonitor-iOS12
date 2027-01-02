@@ -118,6 +118,13 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         }
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // Restart Bonjour discovery after returning from the settings, log or
+        // diagnostics screens (viewWillDisappear stopped it).
+        discovery.start()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         discovery.stop()
@@ -507,7 +514,10 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         if !didAutoConnect, EMSettings.wifiAutoConnect, let last = EMSettings.lastHost, !last.isUSB {
             didAutoConnect = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, self.controller.activeTransport == .none, !self.controller.isUSBEnabled else { return }
+                // USB listening alone must not block Wi-Fi auto-connect: the
+                // listener is idle until the Host dials in. Only skip when a
+                // session (USB or Wi-Fi) is already active.
+                guard let self, self.controller.activeTransport == .none else { return }
                 self.hostField.text = "\(last.host):\(last.port)"
                 self.connect()
             }

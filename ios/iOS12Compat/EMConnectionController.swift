@@ -77,12 +77,21 @@ final class EMConnectionController {
     private(set) var usbState: USBState = .stopped
     private(set) var activeTransport: Transport = .none
     private(set) var streamConfig: StreamConfig?
-    private(set) var decodedFrames: UInt64 = 0
     private(set) var hostName: String?
     private(set) var lastDecodedFPS: Double = 0
     private(set) var lastReceivedFPS: Double = 0
-    private(set) var lastDecodeLatencyMs: Double?
     private(set) var autoQualityEvents: [String] = []
+
+    /// Decode counters are written on the VideoToolbox output thread and read
+    /// on the main queue (FPS window and diagnostics snapshot), so they live
+    /// behind a lock.
+    private struct DecodeStats {
+        var frames: UInt64 = 0
+        var latencyMs: Double?
+    }
+    private let decodeStats = EMLock(initialState: DecodeStats())
+    /// Decoded frames in the current session.
+    var decodedFrames: UInt64 { decodeStats.withLock { $0.frames } }
 
     /// Current session link (UDPReceiver on Wi-Fi, FramedLink on USB).
     private var link: MediaLink?
@@ -191,7 +200,13 @@ final class EMConnectionController {
         let requested = EMSettings.resolution
         let fps = EMSettings.frameRate
         if self.link != nil || channel != nil {
+            let wasUSB = activeTransport == .usb
             stopSession(sendBye: true)
+            // A manual Wi-Fi connect while a USB session is live drops the USB
+            // link; keep the USB state label truthful (listener keeps running).
+            if wasUSB, usbWanted {
+                publishUSB(.waiting(Self.usbPort))
+            }
         }
         publish(.connecting("正在连接 \(trimmed):\(port)…"))
         SupportDiagnostics.shared.record(
@@ -281,6 +296,7 @@ final class EMConnectionController {
     /// with a BYE first.
     func stopUSB() {
         usbWanted = false
+        usbListenerRetries = 0
         usbListenerRetryWork?.cancel()
         usbListenerRetryWork = nil
         if activeTransport == .usb, let link {
@@ -341,6 +357,7 @@ final class EMConnectionController {
     /// USB was enabled.
     func resumeUSBListeningIfNeeded() {
         guard usbWanted, usbListener == nil else { return }
+        usbListenerRetries = 0
         startUSBListening()
     }
 
@@ -377,10 +394,9 @@ final class EMConnectionController {
         self.activeTransport = isUSB ? .usb : .wifi
         self.streamConfig = nil
         self.hostName = nil
-        self.decodedFrames = 0
+        self.decodeStats.withLock { $0 = DecodeStats() }
         self.lastDecodedFPS = 0
         self.lastReceivedFPS = 0
-        self.lastDecodeLatencyMs = nil
 
         let tag = isUSB ? "usb" : "udp"
 
@@ -425,13 +441,16 @@ final class EMConnectionController {
         }
 
         let fail: (String) -> Void = { [weak self, weak link] message in
-            if isUSB {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let link = link, self.link === link else { return }
+            // Control-channel and decoder callbacks arrive on their own queues;
+            // session state, reconnect state and the auto-quality watch are
+            // main-thread owned, so every failure is handled on main.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let link, self.link === link else { return }
+                if isUSB {
                     self.finishLink(link, usb: .waiting(Self.usbPort), state: .connecting("\(message)，等待电脑重新连接…"))
+                } else {
+                    self.handleWifiFailure(message)
                 }
-            } else {
-                self?.handleWifiFailure(message)
             }
         }
 
@@ -440,8 +459,12 @@ final class EMConnectionController {
             decoder?.setFrameSeqContiguous(info.hostCaps & HelloAck.hostCapContiguousFrameSeq != 0)
             assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, info.streamConfig.fps))
             link?.setAcceptedSessionId(info.sessionId)
-            self?.streamConfig = info.streamConfig
-            self?.hostName = info.hostName
+            // Main-thread owned properties: publish(.connected) below is
+            // enqueued after this block, so the UI already sees the config.
+            DispatchQueue.main.async { [weak self] in
+                self?.streamConfig = info.streamConfig
+                self?.hostName = info.hostName
+            }
             let negotiated = "\(info.streamConfig.width)x\(info.streamConfig.height)"
             SupportDiagnostics.shared.record(
                 "info", "ctrl",
@@ -471,11 +494,13 @@ final class EMConnectionController {
             self?.applyStreamConfig(config, transport: tag, requested: requestedQuality, context: "stream_config_changed")
         }
         channel.onHeartbeat = { [weak self, weak assembler] heartbeat in
-            guard let self, let current = self.streamConfig else { return }
-            let next = heartbeat.streamConfig
-            guard next != current else { return }
-            assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, next.fps))
-            self.applyStreamConfig(next, transport: tag, requested: requestedQuality, context: "heartbeat_stream_config")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let current = self.streamConfig else { return }
+                let next = heartbeat.streamConfig
+                guard next != current else { return }
+                assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, next.fps))
+                self.applyStreamConfig(next, transport: tag, requested: requestedQuality, context: "heartbeat_stream_config")
+            }
         }
         channel.onPCNotStreaming = { [weak self] _, _ in
             self?.publish(.connecting("已找到电脑，等待它开始串流…"))
@@ -486,9 +511,15 @@ final class EMConnectionController {
         channel.onHandshakeTimeout = {
             fail("连接超时：没有收到电脑的 HELLO_ACK")
         }
-        channel.onBye = { [weak self] reason in
+        channel.onBye = { [weak self, weak link] reason in
             if !isUSB, reason == .userDisconnect || reason == .hostDisconnected {
-                self?.publish(.failed("电脑结束了会话 (reason=\(reason.rawValue))"))
+                // Host-side end: tear the session down so the FPS watch or the
+                // decoder cannot fire later and reconnect on their own.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let link, self.link === link else { return }
+                    self.stopSession(sendBye: false)
+                    self.publish(.failed("电脑结束了会话 (reason=\(reason.rawValue))"))
+                }
             } else {
                 fail("电脑结束了会话 (reason=\(reason.rawValue))")
             }
@@ -528,11 +559,11 @@ final class EMConnectionController {
             guard let self else { return }
             _ = self.frameSlot.set(pixelBuffer, sequence: sequence)
             self.metrics.recordDecoded(at: ControlChannel.clientNowUs(), captureUs: timestampUs)
-            self.decodedFrames &+= 1
             let assembled = self.assembledAt.withLock { $0 }
-            if assembled > 0 {
-                let ms = (CACurrentMediaTime() - assembled) * 1000
-                self.lastDecodeLatencyMs = ms
+            let latency: Double? = assembled > 0 ? (CACurrentMediaTime() - assembled) * 1000 : nil
+            self.decodeStats.withLock { stats in
+                stats.frames &+= 1
+                if let latency { stats.latencyMs = latency }
             }
         }
         decoder.onNeedsKeyframe = { [weak channel] in
@@ -566,13 +597,13 @@ final class EMConnectionController {
         requested: EMQualityMode,
         context: String
     ) {
-        streamConfig = config
         SupportDiagnostics.shared.record(
             "info", "ctrl",
             "time=\(Self.logTime()) transport=\(tag) event=\(context) negotiated=\(config.width)x\(config.height) fps=\(config.fps) codec=\(config.codec) bitrate=\(config.bitrateBps)"
         )
         Self.logResolutionMatch(transport: tag, negotiated: config, requested: requested, context: context)
         DispatchQueue.main.async { [weak self] in
+            self?.streamConfig = config
             self?.onStreamConfigChange?(config)
         }
     }
@@ -580,10 +611,14 @@ final class EMConnectionController {
     // MARK: - Wi-Fi reconnect
 
     private func handleWifiFailure(_ message: String) {
+        // A stale Wi-Fi failure must never tear down a live USB session.
+        guard activeTransport != .usb else { return }
         guard !userDisconnected,
               EMSettings.autoReconnect,
-              lastWifiHost != nil,
-              activeTransport != .usb else {
+              lastWifiHost != nil else {
+            // Terminal failure: drop the link, decoder and FPS watch so the
+            // auto-quality policy cannot reconnect after we gave up.
+            stopSession(sendBye: false)
             publish(.failed(message))
             return
         }
@@ -596,6 +631,7 @@ final class EMConnectionController {
                 "warning", "conn",
                 "time=\(Self.logTime()) transport=wifi event=reconnect_exhausted attempts=\(reconnectPolicy.attempts) reason=\(reason)"
             )
+            stopSession(sendBye: false)
             publish(.failed("自动重连失败（已尝试 \(reconnectPolicy.attempts) 次）：\(reason)"))
             return
         }
@@ -606,6 +642,9 @@ final class EMConnectionController {
             "time=\(Self.logTime()) transport=wifi event=reconnect_scheduled attempt=\(attempt)/\(maxAttempts) delay=\(Int(delay))s reason=\(reason)"
         )
         publish(.connecting("连接断开，\(Int(delay)) 秒后重连（\(attempt)/\(maxAttempts)）…"))
+        // Stop the dead link/decoder/FPS watch while waiting so nothing else
+        // can start a parallel reconnect during the backoff delay.
+        stopSession(sendBye: false)
         reconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.userDisconnected, self.activeTransport != .usb, let host = self.lastWifiHost else { return }
@@ -803,7 +842,7 @@ final class EMConnectionController {
             negotiatedResolution: streamConfig.map { "\($0.width)×\($0.height)" },
             decodedFPS: lastDecodedFPS,
             receivedFPS: lastReceivedFPS,
-            decodeLatencyMs: lastDecodeLatencyMs,
+            decodeLatencyMs: decodeStats.withLock { $0.latencyMs },
             framesDropped: counters?.framesDropped ?? 0,
             bitrateMbps: bitrate,
             qualityDescription: "\(EMSettings.resolution.displayName) · \(EMSettings.frameRate.rawValue)fps · \(EMSettings.pictureQuality.title)",
@@ -833,6 +872,14 @@ final class EMConnectionController {
 
     // MARK: - Teardown
 
+    /// Forget per-session counters so a disconnected snapshot never shows
+    /// stale values.
+    private func resetSessionMetrics() {
+        decodeStats.withLock { $0 = DecodeStats() }
+        lastDecodedFPS = 0
+        lastReceivedFPS = 0
+    }
+
     /// Stop the current session link (UDP or USB) without touching the USB
     /// listener or publishing state.
     private func stopSession(sendBye: Bool) {
@@ -849,6 +896,7 @@ final class EMConnectionController {
         streamConfig = nil
         hostName = nil
         activeTransport = .none
+        resetSessionMetrics()
         pointerOverlay.reset()
     }
 
@@ -866,6 +914,7 @@ final class EMConnectionController {
         streamConfig = nil
         hostName = nil
         activeTransport = .none
+        resetSessionMetrics()
         pointerOverlay.reset()
         state = newState
         onStateChange?(newState)
