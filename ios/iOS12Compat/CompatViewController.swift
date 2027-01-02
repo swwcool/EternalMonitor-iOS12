@@ -171,7 +171,6 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             setupPanel.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor, constant: 12),
             setupPanel.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
             setupPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 700),
-            setupPanel.widthAnchor.constraint(equalTo: guide.widthAnchor, multiplier: 0.86, priority: UILayoutPriority(500)),
             setupPanel.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 16),
             setupPanel.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -16),
             setupPanel.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor, constant: -12),
@@ -181,6 +180,9 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             panelStack.trailingAnchor.constraint(equalTo: setupPanel.trailingAnchor, constant: -14),
             panelStack.bottomAnchor.constraint(equalTo: setupPanel.bottomAnchor, constant: -14)
         ])
+        let preferredWidth = setupPanel.widthAnchor.constraint(equalTo: guide.widthAnchor, multiplier: 0.86)
+        preferredWidth.priority = UILayoutPriority(500)
+        preferredWidth.isActive = true
 
         titleLabel.text = "EternalMonitor · iPad 副屏"
         titleLabel.textColor = UIColor(white: 0.96, alpha: 1)
