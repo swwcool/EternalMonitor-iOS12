@@ -1,5 +1,6 @@
 import Foundation
 import CoreVideo
+import QuartzCore
 
 /// Minimal iOS 12 video client controller for both transports.
 ///
@@ -53,9 +54,7 @@ final class EMConnectionController {
         case usb
     }
 
-    /// Initial performance target: 1024x768, H.264 only, 30 fps.
-    static let targetWidth: UInt16 = 1024
-    static let targetHeight: UInt16 = 768
+    /// H.264 only, 30 fps; resolution comes from `EMQualityMode`.
     static let preferredFPS: UInt8 = 30
     /// Fixed loopback port the Host dials through Apple's USB service
     /// (matches Host `usbmuxd::APP_PORT` and `FramedLink.onListenerReady(9877)`).
@@ -83,9 +82,21 @@ final class EMConnectionController {
     /// The user (or foreground recovery) wants USB listening to run.
     private var usbWanted = false
 
+    /// Last Wi-Fi target, so a performance downgrade can reconnect to it.
+    private var lastWifiHost: String?
+    private var lastWifiPort: UInt16 = 9876
+    /// Decoded-frame rate watch used for automatic quality fallback.
+    private var fpsTimer: DispatchSourceTimer?
+    private var fpsSampleFrames: UInt64 = 0
+    private var fpsSampleAt: CFTimeInterval = 0
+    private var fpsSessionStart: CFTimeInterval = 0
+    private var downgradedInSession = false
+
     private let metrics = ReceiverMetrics()
 
     deinit {
+        fpsTimer?.cancel()
+        fpsTimer = nil
         usbListener?.onState = nil
         usbListener?.onAccepted = nil
         usbListener?.stop()
@@ -95,11 +106,17 @@ final class EMConnectionController {
     // MARK: - Identity
 
     /// HELLO2 identity for the iOS 12 client: H.264 only (no HEVC on A7),
-    /// 1024x768, 30 fps, v2 path (no v3 capability bits are sent).
+    /// the chosen quality mode's 4:3 size, 30 fps, v2 path (no v3 bits).
+    ///
+    /// The Host sizes its virtual display to the screen size reported here
+    /// (`display_profile::profile_for`), so `quality` is how Wi-Fi and USB
+    /// both select the stream resolution without a protocol change.
+    /// `quality` defaults to `.smooth` (1024x768) for callers that want the
+    /// original baseline; live sessions pass `EMQualityMode.current`.
     ///
     /// Over USB the tunnel is reliable, so — like the original app — NACK
     /// and media-size negotiation are not advertised.
-    static func makeIdentity(isUSB: Bool = false) -> ControlChannel.ClientIdentity {
+    static func makeIdentity(isUSB: Bool = false, quality: EMQualityMode = .smooth) -> ControlChannel.ClientIdentity {
         var featureCaps: UInt16 = Hello2.featureChecksUpdates
             | Hello2.featureStandbyStatus | Hello2.featurePowerBye
         if !isUSB {
@@ -107,10 +124,10 @@ final class EMConnectionController {
         }
         return ControlChannel.ClientIdentity(
             deviceName: "iPad (iOS 12)",
-            screenPxW: targetWidth,
-            screenPxH: targetHeight,
-            screenPtW: targetWidth,
-            screenPtH: targetHeight,
+            screenPxW: quality.width,
+            screenPxH: quality.height,
+            screenPtW: quality.width,
+            screenPtH: quality.height,
             refreshHz: 60,
             decoderCaps: Hello2.capDecodeH264,
             featureCaps: featureCaps,
@@ -129,9 +146,11 @@ final class EMConnectionController {
             publish(.failed("请输入 Windows 电脑的 IP 地址"))
             return
         }
+        lastWifiHost = trimmed
+        lastWifiPort = port
         disconnect(notify: false)
         publish(.connecting("正在连接 \(trimmed):\(port)…"))
-        SupportDiagnostics.shared.record("info", "conn", "connect host=\(trimmed) port=\(port)")
+        SupportDiagnostics.shared.record("info", "conn", "connect host=\(trimmed) port=\(port) quality=\(EMQualityMode.current.displayName)")
 
         let receiver = UDPReceiver(port: port, backend: .bsd)
         attach(link: receiver, isUSB: false)
@@ -292,7 +311,7 @@ final class EMConnectionController {
         link.onListenerReady = { [weak self, weak link, weak channel] actualPort in
             guard let self, let link, self.link === link else { return }
             SupportDiagnostics.shared.record("info", tag, "local port \(actualPort); starting HELLO2")
-            channel?.startHandshake(listenPort: actualPort, identity: Self.makeIdentity(isUSB: isUSB))
+            channel?.startHandshake(listenPort: actualPort, identity: Self.makeIdentity(isUSB: isUSB, quality: EMQualityMode.current))
         }
         link.onControlDatagram = { [weak channel] data in
             channel?.handleControl(data)
@@ -340,6 +359,7 @@ final class EMConnectionController {
             if isUSB {
                 self?.publishUSB(.connected(host: info.hostName, fps: info.streamConfig.fps))
             }
+            self?.startFPSMonitor()
         }
         channel.onStreamConfig = { [weak self, weak assembler] config in
             assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, config.fps))
@@ -418,11 +438,76 @@ final class EMConnectionController {
         }
     }
 
+    // MARK: - Performance fallback
+
+    /// Watch decoded frame rate once a session is up. If it stays below
+    /// 12 fps after the first 8 seconds, step the quality down one level
+    /// (once per session) and reconnect so the Host re-negotiates the size.
+    private func startFPSMonitor() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stopFPSMonitor()
+            self.downgradedInSession = false
+            let now = CACurrentMediaTime()
+            self.fpsSessionStart = now
+            self.fpsSampleAt = now
+            self.fpsSampleFrames = self.decodedFrames
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in self?.tickFPS() }
+            self.fpsTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func stopFPSMonitor() {
+        fpsTimer?.cancel()
+        fpsTimer = nil
+    }
+
+    private func tickFPS() {
+        guard activeTransport != .none else {
+            stopFPSMonitor()
+            return
+        }
+        let now = CACurrentMediaTime()
+        let elapsed = now - fpsSampleAt
+        guard elapsed >= 5 else { return }
+        let frames = decodedFrames
+        let delta = frames >= fpsSampleFrames ? frames - fpsSampleFrames : 0
+        let fps = Double(delta) / elapsed
+        fpsSampleFrames = frames
+        fpsSampleAt = now
+        guard now - fpsSessionStart >= 8,
+              !downgradedInSession,
+              fps < 12,
+              let lower = EMQualityMode.current.nextLower else { return }
+        downgradedInSession = true
+        EMQualityMode.current = lower
+        SupportDiagnostics.shared.record(
+            "warning", "quality",
+            "decoded fps \(Int(fps)) below 12; downgrading to \(lower.displayName) and reconnecting"
+        )
+        autoDowngrade(to: lower)
+    }
+
+    private func autoDowngrade(to mode: EMQualityMode) {
+        stopFPSMonitor()
+        let message = "帧率偏低，画质已降为 \(mode.displayName)"
+        if activeTransport == .wifi, let host = lastWifiHost {
+            publish(.connecting("\(message)，正在重新连接…"))
+            connect(host: host, port: lastWifiPort)
+        } else if activeTransport == .usb, let link {
+            finishLink(link, usb: .waiting(Self.usbPort), state: .connecting("\(message)，等待电脑重新连接…"))
+        }
+    }
+
     // MARK: - Teardown
 
     /// Stop the current session link (UDP or USB) without touching the USB
     /// listener or publishing state.
     private func stopSession(sendBye: Bool) {
+        stopFPSMonitor()
         let oldLink = link
         if sendBye { channel?.sendBye(.userDisconnect) }
         channel?.stop()
@@ -440,6 +525,7 @@ final class EMConnectionController {
     /// Tear down one link that failed or closed. Must run on the main queue.
     private func finishLink(_ finished: MediaLink, usb: USBState, state newState: State) {
         guard link === finished else { return }
+        stopFPSMonitor()
         channel?.stop()
         finished.stop()
         decoder?.shutdown()
