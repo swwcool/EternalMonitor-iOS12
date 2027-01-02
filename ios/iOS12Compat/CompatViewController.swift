@@ -1,17 +1,23 @@
 import UIKit
 
 /// Minimal iOS 12 connection screen: Bonjour discovery, manual host entry,
-/// connect/disconnect, and the Metal video view for the Windows extended
-/// desktop stream.
+/// Wi-Fi connect/disconnect, USB cable entry/status, and the Metal video view
+/// for the Windows extended desktop stream.
 final class CompatViewController: UIViewController, UITextFieldDelegate {
     private let statusLabel = UILabel()
     private let hostField = UITextField()
     private let scanButton = UIButton(type: .system)
     private let connectButton = UIButton(type: .system)
     private let discoveredLabel = UILabel()
+    private let usbStatusLabel = UILabel()
+    private let usbButton = UIButton(type: .system)
     private let controller = EMConnectionController()
     private lazy var videoView = EMVideoView(frameSlot: controller.frameSlot, pointer: controller.pointerOverlay)
     private let discovery = EMHostDiscovery()
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -29,7 +35,24 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         }
         discovery.start()
 
-        // Automation hook: EM_AUTOCONNECT=host:port connects immediately.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+
+        // Automation hooks: EM_AUTOCONNECT=host:port connects over Wi-Fi
+        // immediately; EM_USB_AUTOCONNECT=1 starts the USB listener at launch.
+        if ProcessInfo.processInfo.environment["EM_USB_AUTOCONNECT"] == "1" {
+            controller.connectUSB()
+        }
         if let target = ProcessInfo.processInfo.environment["EM_AUTOCONNECT"], !target.isEmpty {
             hostField.text = target
             connectTapped()
@@ -77,6 +100,18 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         discoveredLabel.numberOfLines = 2
         discoveredLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        usbStatusLabel.textColor = UIColor(white: 0.78, alpha: 1)
+        usbStatusLabel.font = UIFont.systemFont(ofSize: 12, weight: .medium)
+        usbStatusLabel.numberOfLines = 2
+        usbStatusLabel.text = "USB 未启用"
+        usbStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        usbButton.setTitle("USB 连接", for: .normal)
+        usbButton.setTitleColor(UIColor(red: 1.0, green: 0.78, blue: 0.42, alpha: 1), for: .normal)
+        usbButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        usbButton.addTarget(self, action: #selector(usbTapped), for: .touchUpInside)
+        usbButton.translatesAutoresizingMaskIntoConstraints = false
+
         videoView.translatesAutoresizingMaskIntoConstraints = false
 
         view.addSubview(statusLabel)
@@ -84,6 +119,8 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         view.addSubview(scanButton)
         view.addSubview(connectButton)
         view.addSubview(discoveredLabel)
+        view.addSubview(usbStatusLabel)
+        view.addSubview(usbButton)
         view.addSubview(videoView)
 
         let guide = view.safeAreaLayoutGuide
@@ -109,7 +146,16 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             discoveredLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
             discoveredLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
 
-            videoView.topAnchor.constraint(equalTo: discoveredLabel.bottomAnchor, constant: 6),
+            usbButton.topAnchor.constraint(equalTo: discoveredLabel.bottomAnchor, constant: 6),
+            usbButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+            usbButton.widthAnchor.constraint(equalToConstant: 96),
+            usbButton.heightAnchor.constraint(equalToConstant: 32),
+
+            usbStatusLabel.centerYAnchor.constraint(equalTo: usbButton.centerYAnchor),
+            usbStatusLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
+            usbStatusLabel.trailingAnchor.constraint(equalTo: usbButton.leadingAnchor, constant: -8),
+
+            videoView.topAnchor.constraint(equalTo: usbButton.bottomAnchor, constant: 6),
             videoView.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
             videoView.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
             videoView.bottomAnchor.constraint(equalTo: guide.bottomAnchor)
@@ -132,6 +178,32 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             case .failed(let message):
                 self.statusLabel.text = "错误: \(message)"
                 self.connectButton.setTitle("连接", for: .normal)
+            }
+        }
+        controller.onUSBStateChange = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .stopped:
+                self.usbStatusLabel.text = "USB 已关闭（未启用）"
+                self.usbButton.setTitle("USB 连接", for: .normal)
+            case .listening(let port):
+                self.usbStatusLabel.text = "USB 监听中 127.0.0.1:\(port)…"
+                self.usbButton.setTitle("停止 USB", for: .normal)
+            case .waiting(let port):
+                self.usbStatusLabel.text = "USB 监听中 127.0.0.1:\(port) · 等待电脑连接"
+                self.usbButton.setTitle("停止 USB", for: .normal)
+            case .connecting:
+                self.usbStatusLabel.text = "USB 已接入，等待电脑握手…"
+                self.usbButton.setTitle("停止 USB", for: .normal)
+            case .connected(let host, let fps):
+                self.usbStatusLabel.text = "USB 已连接 \(host) · H.264 · \(fps) fps"
+                self.usbButton.setTitle("停止 USB", for: .normal)
+            case .disconnected:
+                self.usbStatusLabel.text = "USB 已断开"
+                self.usbButton.setTitle(self.controller.isUSBEnabled ? "停止 USB" : "USB 连接", for: .normal)
+            case .failed(let message):
+                self.usbStatusLabel.text = "USB 连接失败: \(message)"
+                self.usbButton.setTitle("USB 连接", for: .normal)
             }
         }
     }
@@ -158,6 +230,22 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         discovery.stop()
         discoveredLabel.text = "正在扫描局域网…"
         discovery.start()
+    }
+
+    @objc private func usbTapped() {
+        if controller.isUSBEnabled {
+            controller.stopUSB()
+        } else {
+            controller.connectUSB()
+        }
+    }
+
+    @objc private func appDidEnterBackground() {
+        controller.suspendUSB()
+    }
+
+    @objc private func appWillEnterForeground() {
+        controller.resumeUSBListeningIfNeeded()
     }
 
     @objc private func connectTapped() {
