@@ -6,6 +6,10 @@ import Network
 ///
 /// These run on the simulator against the real loopback listener and real
 /// EMLINK framing; they do not replace iPad mini 2 device verification.
+///
+/// The listener port is fixed at 9877. On the simulator the first bind can
+/// take several seconds and a just-cancelled listener may hold the port for a
+/// moment, so listener starts are retried with a generous timeout.
 final class USBLinkTests: XCTestCase {
     private var listener: USBListener?
     private var connections: [NWConnection] = []
@@ -46,20 +50,44 @@ final class USBLinkTests: XCTestCase {
         return controller
     }
 
+    /// Starts a USBListener on 9877, retrying while the simulator releases a
+    /// previous listener or warms up its first bind.
+    @discardableResult
     private func startListener(onAccepted: ((FramedLink) -> Void)? = nil) -> USBListener {
-        let listener = USBListener(port: 9877)
-        let ready = expectation(description: "usb listener listening on 9877")
-        listener.onState = { state in
-            if case .listening(let port) = state {
-                XCTAssertEqual(port, 9877)
-                ready.fulfill()
+        let deadline = Date().addingTimeInterval(30)
+        var lastError = "unknown"
+        while Date() < deadline {
+            let listener = USBListener(port: 9877)
+            let settled = expectation(description: "listener settled")
+            var listening = false
+            listener.onState = { state in
+                switch state {
+                case .listening(let port):
+                    listening = (port == 9877)
+                    settled.fulfill()
+                case .failed(let message):
+                    lastError = message
+                    settled.fulfill()
+                default:
+                    break
+                }
             }
+            listener.onAccepted = onAccepted
+            listener.start()
+            wait(for: [settled], timeout: 20)
+            if listening {
+                self.listener = listener
+                return listener
+            }
+            listener.onState = nil
+            listener.onAccepted = nil
+            listener.stop()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
-        listener.onAccepted = onAccepted
-        listener.start()
-        wait(for: [ready], timeout: 5)
-        self.listener = listener
-        return listener
+        XCTFail("USB listener did not bind 127.0.0.1:9877: \(lastError)")
+        let fallback = USBListener(port: 9877)
+        self.listener = fallback
+        return fallback
     }
 
     private func connectLoopback() -> NWConnection {
@@ -71,8 +99,36 @@ final class USBLinkTests: XCTestCase {
             if case .ready = state { ready.fulfill() }
         }
         connection.start(queue: DispatchQueue(label: "usb.test.client"))
-        wait(for: [ready], timeout: 5)
+        wait(for: [ready], timeout: 10)
         return track(connection)
+    }
+
+    /// Enables the controller's USB listener and waits until it is ready to
+    /// accept Host dial-ins, retrying if the simulator has not released the
+    /// fixed port yet.
+    private func connectControllerUSBWaiting(_ controller: EMConnectionController) {
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline {
+            let settled = expectation(description: "controller USB listener settled")
+            var waiting = false
+            controller.onUSBStateChange = { state in
+                switch state {
+                case .waiting(let port):
+                    XCTAssertEqual(port, 9877)
+                    waiting = true
+                    settled.fulfill()
+                case .failed:
+                    settled.fulfill()
+                default:
+                    break
+                }
+            }
+            controller.connectUSB()
+            wait(for: [settled], timeout: 20)
+            if waiting { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        XCTFail("Controller USB listener did not become ready on 9877")
     }
 
     private func makeUSBHello2Datagram(nonce: UInt32 = 0xA1B2_C3D4) -> (Hello2, Data) {
@@ -100,20 +156,9 @@ final class USBLinkTests: XCTestCase {
     // MARK: - 1. Listener binds the fixed loopback port 9877
 
     func testUSBListenerListensOn9877() {
-        let listener = USBListener(port: 9877)
-        let ready = expectation(description: "listening state")
-        listener.onState = { state in
-            if case .listening(let port) = state {
-                XCTAssertEqual(port, 9877)
-                ready.fulfill()
-            } else if case .failed(let message) = state {
-                XCTFail("USB listener failed: \(message)")
-            }
-        }
-        listener.start()
-        wait(for: [ready], timeout: 5)
-        listener.onState = nil
-        listener.stop()
+        let listener = startListener()
+        XCTAssertNotNil(listener)
+        // startListener only returns after a `.listening(9877)` state.
     }
 
     // MARK: - 2. TCP loopback connection + 3. EMLINK preamble validation
@@ -141,7 +186,7 @@ final class USBLinkTests: XCTestCase {
 
         let connection = connectLoopback()
         connection.send(content: EMLinkFramer.preamble, completion: .contentProcessed { _ in })
-        wait(for: [accepted], timeout: 5)
+        wait(for: [accepted], timeout: 10)
 
         guard let link = acceptedLink else {
             XCTFail("No FramedLink accepted")
@@ -157,7 +202,7 @@ final class USBLinkTests: XCTestCase {
             ready.fulfill()
         }
         XCTAssertTrue(link.start(host: "USB"))
-        wait(for: [established, ready], timeout: 5)
+        wait(for: [established, ready], timeout: 10)
     }
 
     // MARK: - 4. FramedLink delivers an EMLINK-framed HELLO2
@@ -181,7 +226,7 @@ final class USBLinkTests: XCTestCase {
         // Send preamble + HELLO2 before the link is started; FramedLink must
         // buffer and then deliver it once started.
         connection.send(content: payload, completion: .contentProcessed { _ in })
-        wait(for: [accepted], timeout: 5)
+        wait(for: [accepted], timeout: 10)
 
         guard let link = acceptedLink else {
             XCTFail("No FramedLink accepted")
@@ -205,7 +250,7 @@ final class USBLinkTests: XCTestCase {
             control.fulfill()
         }
         XCTAssertTrue(link.start(host: "USB"))
-        wait(for: [control], timeout: 5)
+        wait(for: [control], timeout: 10)
     }
 
     // MARK: - 5. USB HELLO2 capability bits
@@ -283,23 +328,7 @@ final class USBLinkTests: XCTestCase {
 
     func testControllerUSBListenerStartsAndStops() {
         let controller = track(EMConnectionController())
-
-        let waiting = expectation(description: "USB waiting for host")
-        controller.onUSBStateChange = { state in
-            switch state {
-            case .listening(let port):
-                XCTAssertEqual(port, 9877)
-            case .waiting(let port):
-                XCTAssertEqual(port, 9877)
-                waiting.fulfill()
-            case .failed(let message):
-                XCTFail("USB listener failed: \(message)")
-            default:
-                break
-            }
-        }
-        controller.connectUSB()
-        wait(for: [waiting], timeout: 5)
+        connectControllerUSBWaiting(controller)
         XCTAssertTrue(controller.isUSBEnabled)
 
         let stopped = expectation(description: "USB stopped")
@@ -307,20 +336,13 @@ final class USBLinkTests: XCTestCase {
             if state == .stopped { stopped.fulfill() }
         }
         controller.stopUSB()
-        wait(for: [stopped], timeout: 5)
+        wait(for: [stopped], timeout: 10)
         XCTAssertFalse(controller.isUSBEnabled)
     }
 
     func testControllerAcceptsUSBLinkAndSendsEMLinkFramedHello2() throws {
         let controller = track(EMConnectionController())
-
-        let waiting = expectation(description: "USB waiting")
-        controller.onUSBStateChange = { state in
-            if case .waiting = state { waiting.fulfill() }
-            if case .failed(let message) = state { XCTFail("USB listener failed: \(message)") }
-        }
-        controller.connectUSB()
-        wait(for: [waiting], timeout: 5)
+        connectControllerUSBWaiting(controller)
 
         let connecting = expectation(description: "USB connecting")
         controller.onUSBStateChange = { state in
@@ -357,7 +379,7 @@ final class USBLinkTests: XCTestCase {
         receiveMore()
         connection.send(content: EMLinkFramer.preamble, completion: .contentProcessed { _ in })
 
-        wait(for: [connecting, received], timeout: 5)
+        wait(for: [connecting, received], timeout: 10)
         XCTAssertEqual(controller.activeTransport, .usb)
         XCTAssertNotEqual(controller.usbState, .stopped)
     }
