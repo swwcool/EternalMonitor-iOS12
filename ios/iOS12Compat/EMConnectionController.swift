@@ -2,26 +2,37 @@ import Foundation
 import CoreVideo
 import QuartzCore
 
-/// Minimal iOS 12 video client controller for both transports.
+/// Real-time performance snapshot for the diagnostics screen and log export.
+struct EMPerformanceSnapshot {
+    var transport: String
+    var hostName: String?
+    var requestedResolution: String
+    var negotiatedResolution: String?
+    var decodedFPS: Double
+    var receivedFPS: Double
+    /// Time from assembled frame to decoded frame, including queue wait.
+    /// Nil until a frame has been decoded.
+    var decodeLatencyMs: Double?
+    var framesDropped: UInt64
+    /// Host ABR target from StreamConfig; nil when the Host did not report it.
+    var bitrateMbps: Double?
+    var qualityDescription: String
+    var autoQualityEvents: [String]
+}
+
+/// iOS 12 video client controller for Wi-Fi (UDP) and USB (EMLINK tunnel).
 ///
-/// Wi-Fi (unchanged from stage 3):
+/// Both transports share `attach(link:isUSB:)`:
 ///
-///   UDPReceiver (BSD socket) -> MediaDatagrams -> FrameAssembler -> VideoDecoder
-///        |                                   \-> ControlChannel (HELLO2/heartbeat/NACK/keyframe)
-///        \-> FrameSlot -> EMVideoView (Metal)
+///   link -> MediaDatagrams -> FrameAssembler -> VideoDecoder -> FrameSlot -> EMVideoView
+///        \-> ControlChannel (HELLO2 / heartbeat / reports / keyframe requests / BYE)
 ///
-/// USB (stage 4.5-A, reusing the Host's usbmuxd port forward):
+/// 4.7 adds persisted quality/fps settings, bounded Wi-Fi reconnect, USB
+/// redial recovery, low-FPS downgrade with stable recovery (anti-oscillation
+/// policy), last-host memory and a diagnostics snapshot.
 ///
-///   USBListener (NWListener on 127.0.0.1:9877, dialled by the Windows Host
-///   through Apple's usbmuxd) -> FramedLink (EMLINK v1 framing)
-///        -> MediaDatagrams -> FrameAssembler -> VideoDecoder
-///        \-> ControlChannel (same HELLO2/HELLO_ACK protocol, no NACK/MediaSize bits)
-///        \-> FrameSlot -> EMVideoView (Metal)
-///
-/// The v3 sealed transport (EternalTransportV3/PrivateConnection) is disabled
-/// for the iOS 12 target; the Host still accepts this v2 client. Traffic on
-/// the LAN and over the USB tunnel is therefore not encrypted by v3 (same
-/// trust model as older v2 clients) — this is a deliberate tradeoff.
+/// The v3 sealed transport remains disabled for the iOS 12 target; the Host
+/// accepts this v2 client (plaintext, same trust model as earlier stages).
 final class EMConnectionController {
     enum State: Equatable {
         case idle
@@ -32,19 +43,12 @@ final class EMConnectionController {
 
     /// USB link lifecycle shown by the UI.
     enum USBState: Equatable {
-        /// USB is off (not enabled by the user).
         case stopped
-        /// Listener is starting on the fixed loopback port.
         case listening(UInt16)
-        /// Listener is ready; waiting for the Windows Host to dial in.
         case waiting(UInt16)
-        /// A tunnel was accepted; waiting for the preamble / HELLO_ACK.
         case connecting
-        /// Session established over USB.
         case connected(host: String, fps: UInt16)
-        /// A previously established USB link closed.
         case disconnected
-        /// Listener or link failed.
         case failed(String)
     }
 
@@ -54,7 +58,7 @@ final class EMConnectionController {
         case usb
     }
 
-    /// H.264 only, 30 fps; resolution comes from `EMQualityMode`.
+    /// H.264 only, 30 fps default; resolution/fps come from `EMSettings`.
     static let preferredFPS: UInt8 = 30
     /// Fixed loopback port the Host dials through Apple's USB service
     /// (matches Host `usbmuxd::APP_PORT` and `FramedLink.onListenerReady(9877)`).
@@ -63,7 +67,7 @@ final class EMConnectionController {
     var onStateChange: ((State) -> Void)?
     var onUSBStateChange: ((USBState) -> Void)?
     /// Called on the main queue when the Host reports a new StreamConfig
-    /// (e.g. after a display resize or encoder change mid-session).
+    /// (e.g. after a display resize, ABR step or encoder change).
     var onStreamConfigChange: ((StreamConfig) -> Void)?
 
     let frameSlot = FrameSlot()
@@ -74,6 +78,11 @@ final class EMConnectionController {
     private(set) var activeTransport: Transport = .none
     private(set) var streamConfig: StreamConfig?
     private(set) var decodedFrames: UInt64 = 0
+    private(set) var hostName: String?
+    private(set) var lastDecodedFPS: Double = 0
+    private(set) var lastReceivedFPS: Double = 0
+    private(set) var lastDecodeLatencyMs: Double?
+    private(set) var autoQualityEvents: [String] = []
 
     /// Current session link (UDPReceiver on Wi-Fi, FramedLink on USB).
     private var link: MediaLink?
@@ -84,24 +93,36 @@ final class EMConnectionController {
     private var usbListener: USBListener?
     /// The user (or foreground recovery) wants USB listening to run.
     private var usbWanted = false
+    private var usbListenerRetries = 0
+    private var usbListenerRetryWork: DispatchWorkItem?
 
-    /// Last Wi-Fi target, so a performance downgrade can reconnect to it.
+    /// Last Wi-Fi target, so reconnects and quality changes can re-dial it.
     private var lastWifiHost: String?
     private var lastWifiPort: UInt16 = 9876
-    /// Decoded-frame rate watch used for automatic quality fallback.
+    private var userDisconnected = false
+    private var reconnectPolicy = EMReconnectPolicy()
+    private var reconnectWork: DispatchWorkItem?
+
+    /// Decoded-frame rate watch and automatic quality policy.
     private var fpsTimer: DispatchSourceTimer?
     private var fpsSampleFrames: UInt64 = 0
+    private var fpsSampleComplete: UInt64 = 0
     private var fpsSampleAt: CFTimeInterval = 0
     private var fpsSessionStart: CFTimeInterval = 0
-    private var downgradedInSession = false
-    /// Quality mode sent in the current/last HELLO2 (for logs and fallback).
+    private var autoPolicy = EMAutoQualityPolicy()
+    /// Quality mode sent in the current/last HELLO2.
     private var negotiatedQuality: EMQualityMode = .ultra
+    private let assembledAt = EMLock<CFTimeInterval>(initialState: 0)
 
     private let metrics = ReceiverMetrics()
 
     deinit {
         fpsTimer?.cancel()
         fpsTimer = nil
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        usbListenerRetryWork?.cancel()
+        usbListenerRetryWork = nil
         usbListener?.onState = nil
         usbListener?.onAccepted = nil
         usbListener?.stop()
@@ -111,17 +132,20 @@ final class EMConnectionController {
     // MARK: - Identity
 
     /// HELLO2 identity for the iOS 12 client: H.264 only (no HEVC on A7),
-    /// the chosen quality mode's 4:3 size, 30 fps, v2 path (no v3 bits).
+    /// the chosen quality mode's 4:3 size, chosen fps (default 30), v2 path.
     ///
-    /// The Host sizes its virtual display to the screen size reported here
-    /// (`display_profile::profile_for`), so `quality` is how Wi-Fi and USB
-    /// both select the stream resolution without a protocol change.
-    /// `quality` defaults to `.smooth` (1024x768) for callers that want the
-    /// original baseline; live sessions pass `EMQualityMode.current`.
+    /// The Host sizes its virtual display to `screenPxW/H`
+    /// (`display_profile::profile_for`) and caps its frame rate by
+    /// `preferredFPS` (`control.rs::effective_fps`), so resolution and fps
+    /// need no protocol change. Over USB NACK/MediaSize are not advertised.
     ///
-    /// Over USB the tunnel is reliable, so — like the original app — NACK
-    /// and media-size negotiation are not advertised.
-    static func makeIdentity(isUSB: Bool = false, quality: EMQualityMode = .smooth) -> ControlChannel.ClientIdentity {
+    /// `quality` and `fps` default to the original baseline so existing
+    /// callers/tests keep 1024x768@30; live sessions pass `EMSettings`.
+    static func makeIdentity(
+        isUSB: Bool = false,
+        quality: EMQualityMode = .smooth,
+        fps: UInt8 = 30
+    ) -> ControlChannel.ClientIdentity {
         var featureCaps: UInt16 = Hello2.featureChecksUpdates
             | Hello2.featureStandbyStatus | Hello2.featurePowerBye
         if !isUSB {
@@ -137,7 +161,7 @@ final class EMConnectionController {
             decoderCaps: Hello2.capDecodeH264,
             featureCaps: featureCaps,
             deviceId: 0,
-            preferredFPS: preferredFPS,
+            preferredFPS: fps,
             authToken: Data(repeating: 0, count: 16),
             pairingCode: 0
         )
@@ -145,23 +169,41 @@ final class EMConnectionController {
 
     // MARK: - Wi-Fi
 
+    /// User-initiated Wi-Fi connection.
     func connect(host: String, port: UInt16 = 9876) {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             publish(.failed("请输入 Windows 电脑的 IP 地址"))
             return
         }
+        userDisconnected = false
+        cancelReconnect()
+        reconnectPolicy.reset()
+        autoPolicy.resetForNewSession()
+        startWifi(host: trimmed, port: port)
+    }
+
+    /// Internal start used by user connects and automatic reconnects; does
+    /// not reset reconnect/auto-quality state.
+    private func startWifi(host trimmed: String, port: UInt16) {
         lastWifiHost = trimmed
         lastWifiPort = port
-        disconnect(notify: false)
+        let requested = EMSettings.resolution
+        let fps = EMSettings.frameRate
+        if self.link != nil || channel != nil {
+            stopSession(sendBye: true)
+        }
         publish(.connecting("正在连接 \(trimmed):\(port)…"))
-        SupportDiagnostics.shared.record("info", "conn", "time=\(Self.logTime()) transport=wifi connect host=\(trimmed) port=\(port) quality=\(EMQualityMode.current.displayName) requested=\(EMQualityMode.current.detail)")
+        SupportDiagnostics.shared.record(
+            "info", "conn",
+            "time=\(Self.logTime()) transport=wifi connect host=\(trimmed) port=\(port) quality=\(requested.displayName) fps=\(fps.rawValue) requested=\(requested.detail)"
+        )
 
         let receiver = UDPReceiver(port: port, backend: .bsd)
         attach(link: receiver, isUSB: false)
 
         if !receiver.start(host: trimmed) {
-            publish(.failed("无法启动 UDP 接收"))
+            handleWifiFailure("无法启动 UDP 接收")
         }
     }
 
@@ -174,8 +216,10 @@ final class EMConnectionController {
     /// Entry point: enable USB listening if it is not already running.
     func connectUSB() {
         usbWanted = true
-        guard usbListener == nil else { return }
-        startUSBListening()
+        if usbListener == nil {
+            autoPolicy.resetForNewSession()
+            startUSBListening()
+        }
     }
 
     /// Start (or restart) the loopback USB listener on port 9877.
@@ -191,6 +235,7 @@ final class EMConnectionController {
                 guard let self, let listener, self.usbListener === listener else { return }
                 switch listenerState {
                 case .listening(let port):
+                    self.usbListenerRetries = 0
                     SupportDiagnostics.shared.record("info", "usb", "listening on 127.0.0.1:\(port)")
                     if self.activeTransport != .usb {
                         self.publishUSB(.waiting(port))
@@ -198,8 +243,21 @@ final class EMConnectionController {
                 case .failed(let message):
                     SupportDiagnostics.shared.record("error", "usb", "listener failed: \(message)")
                     self.stopUSBListening()
-                    self.usbWanted = false
-                    self.publishUSB(.failed(message))
+                    if EMSettings.usbAutoListen, self.usbWanted, self.usbListenerRetries < 3 {
+                        self.usbListenerRetries += 1
+                        let delay = Double(self.usbListenerRetries) * 2
+                        self.publishUSB(.listening(Self.usbPort))
+                        let work = DispatchWorkItem { [weak self] in
+                            guard let self, self.usbWanted, self.usbListener == nil else { return }
+                            self.startUSBListening()
+                        }
+                        self.usbListenerRetryWork?.cancel()
+                        self.usbListenerRetryWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                    } else {
+                        self.usbWanted = false
+                        self.publishUSB(.failed(message))
+                    }
                 case .stopped:
                     if self.activeTransport != .usb {
                         self.publishUSB(.stopped)
@@ -223,6 +281,8 @@ final class EMConnectionController {
     /// with a BYE first.
     func stopUSB() {
         usbWanted = false
+        usbListenerRetryWork?.cancel()
+        usbListenerRetryWork = nil
         if activeTransport == .usb, let link {
             finishLink(link, usb: .stopped, state: .idle)
         }
@@ -234,9 +294,15 @@ final class EMConnectionController {
     }
 
     /// A USB tunnel was accepted (preamble already validated by USBListener).
-    /// A cable takes over from Wi-Fi, mirroring the original app.
+    /// A cable takes over from Wi-Fi when USB is the preferred transport;
+    /// with Wi-Fi preferred the dial-in is refused so only one session runs.
     func acceptUSBLink(_ link: FramedLink) {
         guard activeTransport != .usb else {
+            link.stop()
+            return
+        }
+        if activeTransport == .wifi, EMSettings.transportPreference == .wifi {
+            SupportDiagnostics.shared.record("info", "usb", "USB dial-in refused: Wi-Fi is preferred and active")
             link.stop()
             return
         }
@@ -244,6 +310,7 @@ final class EMConnectionController {
             // Drop the Wi-Fi session cleanly before using the cable.
             stopSession(sendBye: true)
         }
+        cancelReconnect()
         SupportDiagnostics.shared.record("info", "usb", "cable accepted; starting EMLINK session")
         publish(.connecting("USB 已接入，正在握手…"))
         publishUSB(.connecting)
@@ -290,7 +357,8 @@ final class EMConnectionController {
     /// Wire one media link (UDP on Wi-Fi, EMLINK-framed TCP tunnel on USB)
     /// into the shared ControlChannel / FrameAssembler / VideoDecoder chain.
     private func attach(link: MediaLink, isUSB: Bool) {
-        let requestedQuality = EMQualityMode.current
+        let requestedQuality = EMSettings.resolution
+        let requestedFPS = EMSettings.frameRate
         negotiatedQuality = requestedQuality
         let assembler = FrameAssembler()
         let decoder = VideoDecoder()
@@ -308,7 +376,11 @@ final class EMConnectionController {
         self.decoder = decoder
         self.activeTransport = isUSB ? .usb : .wifi
         self.streamConfig = nil
+        self.hostName = nil
         self.decodedFrames = 0
+        self.lastDecodedFPS = 0
+        self.lastReceivedFPS = 0
+        self.lastDecodeLatencyMs = nil
 
         let tag = isUSB ? "usb" : "udp"
 
@@ -319,9 +391,12 @@ final class EMConnectionController {
             guard let self, let link, self.link === link else { return }
             SupportDiagnostics.shared.record(
                 "info", tag,
-                "time=\(Self.logTime()) transport=\(tag) local_port=\(actualPort) quality=\(requestedQuality.displayName) requested=\(requestedQuality.detail) starting HELLO2"
+                "time=\(Self.logTime()) transport=\(tag) local_port=\(actualPort) quality=\(requestedQuality.displayName) requested=\(requestedQuality.detail) fps=\(requestedFPS.rawValue) starting HELLO2"
             )
-            channel?.startHandshake(listenPort: actualPort, identity: Self.makeIdentity(isUSB: isUSB, quality: requestedQuality))
+            channel?.startHandshake(
+                listenPort: actualPort,
+                identity: Self.makeIdentity(isUSB: isUSB, quality: requestedQuality, fps: requestedFPS.fps)
+            )
         }
         link.onControlDatagram = { [weak channel] data in
             channel?.handleControl(data)
@@ -331,9 +406,11 @@ final class EMConnectionController {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.link === link else { return }
                 if isUSB {
-                    self.finishLink(link, usb: .failed(error.message), state: .failed(error.message))
+                    // Keep the listener; the Host re-dials when the cable or
+                    // service comes back.
+                    self.finishLink(link, usb: .waiting(Self.usbPort), state: .connecting("USB 连接中断，等待电脑重新连接…"))
                 } else {
-                    self.publish(.failed(error.message))
+                    self.handleWifiFailure(error.message)
                 }
             }
         }
@@ -342,7 +419,7 @@ final class EMConnectionController {
                 guard let self, let link, self.link === link else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.link === link else { return }
-                    self.finishLink(link, usb: .disconnected, state: .failed("USB 连接已断开"))
+                    self.finishLink(link, usb: .waiting(Self.usbPort), state: .connecting("USB 已断开，等待电脑重新连接…"))
                 }
             }
         }
@@ -351,10 +428,10 @@ final class EMConnectionController {
             if isUSB {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let link = link, self.link === link else { return }
-                    self.finishLink(link, usb: .failed(message), state: .failed(message))
+                    self.finishLink(link, usb: .waiting(Self.usbPort), state: .connecting("\(message)，等待电脑重新连接…"))
                 }
             } else {
-                self?.publish(.failed(message))
+                self?.handleWifiFailure(message)
             }
         }
 
@@ -364,6 +441,7 @@ final class EMConnectionController {
             assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, info.streamConfig.fps))
             link?.setAcceptedSessionId(info.sessionId)
             self?.streamConfig = info.streamConfig
+            self?.hostName = info.hostName
             let negotiated = "\(info.streamConfig.width)x\(info.streamConfig.height)"
             SupportDiagnostics.shared.record(
                 "info", "ctrl",
@@ -377,19 +455,27 @@ final class EMConnectionController {
             if isUSB {
                 self?.publishUSB(.connected(host: info.hostName, fps: info.streamConfig.fps))
             }
-            self?.startFPSMonitor()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.reconnectPolicy.reset()
+                if isUSB {
+                    EMSettings.saveLastHost(host: "USB", port: Self.usbPort, name: info.hostName, isUSB: true)
+                } else if let host = self.lastWifiHost {
+                    EMSettings.saveLastHost(host: host, port: self.lastWifiPort, name: info.hostName, isUSB: false)
+                }
+                self.startFPSMonitor()
+            }
         }
         channel.onStreamConfig = { [weak self, weak assembler] config in
             assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, config.fps))
-            self?.streamConfig = config
-            SupportDiagnostics.shared.record(
-                "info", "ctrl",
-                "time=\(Self.logTime()) transport=\(tag) event=stream_config_changed negotiated=\(config.width)x\(config.height) fps=\(config.fps) codec=\(config.codec) bitrate=\(config.bitrateBps)"
-            )
-            Self.logResolutionMatch(transport: tag, negotiated: config, requested: requestedQuality, context: "stream_config_changed")
-            DispatchQueue.main.async { [weak self] in
-                self?.onStreamConfigChange?(config)
-            }
+            self?.applyStreamConfig(config, transport: tag, requested: requestedQuality, context: "stream_config_changed")
+        }
+        channel.onHeartbeat = { [weak self, weak assembler] heartbeat in
+            guard let self, let current = self.streamConfig else { return }
+            let next = heartbeat.streamConfig
+            guard next != current else { return }
+            assembler?.framePeriodUs = 1_000_000 / UInt64(max(1, next.fps))
+            self.applyStreamConfig(next, transport: tag, requested: requestedQuality, context: "heartbeat_stream_config")
         }
         channel.onPCNotStreaming = { [weak self] _, _ in
             self?.publish(.connecting("已找到电脑，等待它开始串流…"))
@@ -400,15 +486,20 @@ final class EMConnectionController {
         channel.onHandshakeTimeout = {
             fail("连接超时：没有收到电脑的 HELLO_ACK")
         }
-        channel.onBye = { reason in
-            fail("电脑结束了会话 (reason=\(reason.rawValue))")
+        channel.onBye = { [weak self] reason in
+            if !isUSB, reason == .userDisconnect || reason == .hostDisconnected {
+                self?.publish(.failed("电脑结束了会话 (reason=\(reason.rawValue))"))
+            } else {
+                fail("电脑结束了会话 (reason=\(reason.rawValue))")
+            }
         }
         channel.onDiagnostic = { message in
             SupportDiagnostics.shared.record("info", "ctrl", "transport=\(tag) \(message)")
         }
 
-        assembler.onFrameAssembled = { [weak decoder, weak assembler, weak channel] data, seq, captureTsUs, isKeyframe in
+        assembler.onFrameAssembled = { [weak self, weak decoder, weak assembler, weak channel] data, seq, captureTsUs, isKeyframe in
             if isKeyframe { channel?.noteKeyframeAssembled() }
+            self?.assembledAt.withLock { $0 = CACurrentMediaTime() }
             let epoch = assembler?.counters.withLock { $0.streamEpoch } ?? 0
             decoder?.decode(packet: FramePacket(
                 seq: seq,
@@ -438,6 +529,11 @@ final class EMConnectionController {
             _ = self.frameSlot.set(pixelBuffer, sequence: sequence)
             self.metrics.recordDecoded(at: ControlChannel.clientNowUs(), captureUs: timestampUs)
             self.decodedFrames &+= 1
+            let assembled = self.assembledAt.withLock { $0 }
+            if assembled > 0 {
+                let ms = (CACurrentMediaTime() - assembled) * 1000
+                self.lastDecodeLatencyMs = ms
+            }
         }
         decoder.onNeedsKeyframe = { [weak channel] in
             channel?.sendKeyframeRequest(streamEpoch: 0, lastCompleteSeq: 0, reason: .decodeError)
@@ -462,6 +558,66 @@ final class EMConnectionController {
             report.pointerShapeId = channel?.pointer?.completeShapeId ?? 0
             return report
         }
+    }
+
+    private func applyStreamConfig(
+        _ config: StreamConfig,
+        transport tag: String,
+        requested: EMQualityMode,
+        context: String
+    ) {
+        streamConfig = config
+        SupportDiagnostics.shared.record(
+            "info", "ctrl",
+            "time=\(Self.logTime()) transport=\(tag) event=\(context) negotiated=\(config.width)x\(config.height) fps=\(config.fps) codec=\(config.codec) bitrate=\(config.bitrateBps)"
+        )
+        Self.logResolutionMatch(transport: tag, negotiated: config, requested: requested, context: context)
+        DispatchQueue.main.async { [weak self] in
+            self?.onStreamConfigChange?(config)
+        }
+    }
+
+    // MARK: - Wi-Fi reconnect
+
+    private func handleWifiFailure(_ message: String) {
+        guard !userDisconnected,
+              EMSettings.autoReconnect,
+              lastWifiHost != nil,
+              activeTransport != .usb else {
+            publish(.failed(message))
+            return
+        }
+        scheduleWifiReconnect(reason: message)
+    }
+
+    private func scheduleWifiReconnect(reason: String) {
+        guard let delay = reconnectPolicy.nextDelay() else {
+            SupportDiagnostics.shared.record(
+                "warning", "conn",
+                "time=\(Self.logTime()) transport=wifi event=reconnect_exhausted attempts=\(reconnectPolicy.attempts) reason=\(reason)"
+            )
+            publish(.failed("自动重连失败（已尝试 \(reconnectPolicy.attempts) 次）：\(reason)"))
+            return
+        }
+        let attempt = reconnectPolicy.attempts
+        let maxAttempts = reconnectPolicy.maxAttempts
+        SupportDiagnostics.shared.record(
+            "info", "conn",
+            "time=\(Self.logTime()) transport=wifi event=reconnect_scheduled attempt=\(attempt)/\(maxAttempts) delay=\(Int(delay))s reason=\(reason)"
+        )
+        publish(.connecting("连接断开，\(Int(delay)) 秒后重连（\(attempt)/\(maxAttempts)）…"))
+        reconnectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.userDisconnected, self.activeTransport != .usb, let host = self.lastWifiHost else { return }
+            self.startWifi(host: host, port: self.lastWifiPort)
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelReconnect() {
+        reconnectWork?.cancel()
+        reconnectWork = nil
     }
 
     // MARK: - Diagnostics helpers
@@ -502,20 +658,19 @@ final class EMConnectionController {
         }
     }
 
-    // MARK: - Performance fallback
+    // MARK: - Performance fallback / recovery
 
-    /// Watch decoded frame rate once a session is up. If it stays below
-    /// 12 fps after the first 8 seconds, step the quality down one level
-    /// (once per session) and reconnect so the Host re-negotiates the size.
+    /// Watch decoded frame rate once a session is up. Each 5 s window feeds
+    /// `EMAutoQualityPolicy`; a change reconnects so the Host re-negotiates.
     private func startFPSMonitor() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.stopFPSMonitor()
-            self.downgradedInSession = false
             let now = CACurrentMediaTime()
             self.fpsSessionStart = now
             self.fpsSampleAt = now
             self.fpsSampleFrames = self.decodedFrames
+            self.fpsSampleComplete = self.assembler?.counters.withLock { $0.framesComplete } ?? 0
             let timer = DispatchSource.makeTimerSource(queue: .main)
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in self?.tickFPS() }
@@ -529,6 +684,16 @@ final class EMConnectionController {
         fpsTimer = nil
     }
 
+    /// User picked resolution/fps/picture quality: pin the session so the
+    /// automatic policy cannot immediately override the choice.
+    func noteManualQualityChange() {
+        autoPolicy.pinForSession()
+        SupportDiagnostics.shared.record(
+            "info", "quality",
+            "time=\(Self.logTime()) event=manual_quality_pin transport=\(transportTag) quality=\(EMSettings.resolution.displayName) fps=\(EMSettings.frameRate.rawValue)"
+        )
+    }
+
     private func tickFPS() {
         guard activeTransport != .none else {
             stopFPSMonitor()
@@ -540,43 +705,130 @@ final class EMConnectionController {
         let frames = decodedFrames
         let delta = frames >= fpsSampleFrames ? frames - fpsSampleFrames : 0
         let fps = Double(delta) / elapsed
+        let complete = assembler?.counters.withLock { $0.framesComplete } ?? 0
+        let completeDelta = complete >= fpsSampleComplete ? complete - fpsSampleComplete : 0
+        let receivedFPS = Double(completeDelta) / elapsed
         fpsSampleFrames = frames
+        fpsSampleComplete = complete
         fpsSampleAt = now
+        lastDecodedFPS = fps
+        lastReceivedFPS = receivedFPS
+
         let tag = transportTag
         let negotiated = streamConfig.map { "\($0.width)x\($0.height)" } ?? "unknown"
         SupportDiagnostics.shared.record(
             "info", "fps",
-            "time=\(Self.logTime()) transport=\(tag) quality=\(negotiatedQuality.displayName) requested=\(negotiatedQuality.detail) negotiated=\(negotiated) decoded_fps=\(String(format: "%.1f", fps)) frames=\(delta) window=\(String(format: "%.1f", elapsed))s"
+            "time=\(Self.logTime()) transport=\(tag) quality=\(negotiatedQuality.displayName) requested=\(negotiatedQuality.detail) negotiated=\(negotiated) decoded_fps=\(String(format: "%.1f", fps)) received_fps=\(String(format: "%.1f", receivedFPS)) frames=\(delta) window=\(String(format: "%.1f", elapsed))s"
         )
-        guard now - fpsSessionStart >= 8,
-              !downgradedInSession,
-              fps < 12,
-              let lower = EMQualityMode.current.nextLower else { return }
-        downgradedInSession = true
-        let beforeQuality = negotiatedQuality
-        EMQualityMode.current = lower
-        SupportDiagnostics.shared.record(
-            "warning", "quality",
-            "time=\(Self.logTime()) event=auto_downgrade transport=\(tag) reason=decoded_fps_below_threshold measured_fps=\(String(format: "%.1f", fps)) threshold=12 window=\(String(format: "%.1f", elapsed))s session_age=\(String(format: "%.1f", now - fpsSessionStart))s before_quality=\(beforeQuality.displayName) before_resolution=\(negotiated) after_quality=\(lower.displayName) after_resolution=\(lower.detail)"
+
+        let action = autoPolicy.record(
+            fps: fps,
+            now: now,
+            current: EMSettings.resolution,
+            enabled: EMSettings.autoQuality
         )
-        autoDowngrade(to: lower)
+        guard let action else { return }
+        switch action {
+        case .downgrade(let lower):
+            applyAutoQualityChange(
+                to: lower,
+                event: "auto_downgrade",
+                reason: "decoded_fps_below_threshold",
+                fps: fps,
+                now: now,
+                sessionAge: now - fpsSessionStart
+            )
+        case .upgrade(let higher):
+            applyAutoQualityChange(
+                to: higher,
+                event: "auto_upgrade",
+                reason: "stable_recovery",
+                fps: fps,
+                now: now,
+                sessionAge: now - fpsSessionStart
+            )
+        }
     }
 
-    private func autoDowngrade(to mode: EMQualityMode) {
+    private func applyAutoQualityChange(
+        to mode: EMQualityMode,
+        event: String,
+        reason: String,
+        fps: Double,
+        now: Double,
+        sessionAge: Double
+    ) {
         let tag = transportTag
-        let reconnectMode = tag == "usb" ? "wait_for_host_redial" : "reconnect_wifi"
-        SupportDiagnostics.shared.record(
-            "info", "quality",
-            "time=\(Self.logTime()) event=auto_downgrade_reconnect transport=\(tag) target=\(mode.displayName) mode=\(reconnectMode)"
-        )
+        let beforeQuality = EMSettings.resolution
+        let negotiated = streamConfig.map { "\($0.width)x\($0.height)" } ?? "unknown"
+        EMSettings.resolution = mode
+        let record = "time=\(Self.logTime()) event=\(event) transport=\(tag) reason=\(reason) measured_fps=\(String(format: "%.1f", fps)) before_quality=\(beforeQuality.displayName) before_resolution=\(negotiated) after_quality=\(mode.displayName) after_resolution=\(mode.detail) session_age=\(String(format: "%.1f", sessionAge))s"
+        SupportDiagnostics.shared.record(event == "auto_upgrade" ? "info" : "warning", "quality", record)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.autoQualityEvents.append(record)
+            if self.autoQualityEvents.count > 20 { self.autoQualityEvents.removeFirst(self.autoQualityEvents.count - 20) }
+        }
         stopFPSMonitor()
-        let message = "帧率偏低，画质已降为 \(mode.displayName)"
+        let message = event == "auto_upgrade"
+            ? "帧率稳定，画质已恢复为 \(mode.displayName)"
+            : "帧率偏低，画质已降为 \(mode.displayName)"
         if activeTransport == .wifi, let host = lastWifiHost {
             publish(.connecting("\(message)，正在重新连接…"))
-            connect(host: host, port: lastWifiPort)
+            startWifi(host: host, port: lastWifiPort)
         } else if activeTransport == .usb, let link {
             finishLink(link, usb: .waiting(Self.usbPort), state: .connecting("\(message)，等待电脑重新连接…"))
         }
+    }
+
+    // MARK: - Snapshot
+
+    /// Snapshot for the diagnostics UI (called on main).
+    func performanceSnapshot() -> EMPerformanceSnapshot {
+        let counters = assembler?.counters.withLock { $0 }
+        let transport: String
+        switch activeTransport {
+        case .usb: transport = "USB"
+        case .wifi: transport = "Wi-Fi"
+        case .none: transport = "未连接"
+        }
+        let bitrate: Double? = {
+            guard let bps = streamConfig?.bitrateBps, bps > 0 else { return nil }
+            return Double(bps) / 1_000_000.0
+        }()
+        return EMPerformanceSnapshot(
+            transport: transport,
+            hostName: hostName,
+            requestedResolution: negotiatedQuality.detail,
+            negotiatedResolution: streamConfig.map { "\($0.width)×\($0.height)" },
+            decodedFPS: lastDecodedFPS,
+            receivedFPS: lastReceivedFPS,
+            decodeLatencyMs: lastDecodeLatencyMs,
+            framesDropped: counters?.framesDropped ?? 0,
+            bitrateMbps: bitrate,
+            qualityDescription: "\(EMSettings.resolution.displayName) · \(EMSettings.frameRate.rawValue)fps · \(EMSettings.pictureQuality.title)",
+            autoQualityEvents: autoQualityEvents
+        )
+    }
+
+    /// Text block for log export; unavailable values are marked explicitly.
+    func performanceText() -> String {
+        let s = performanceSnapshot()
+        let latency = s.decodeLatencyMs.map { String(format: "%.1f ms (assemble→decode, includes queue)", $0) } ?? "不可用"
+        let bitrate = s.bitrateMbps.map { String(format: "%.1f Mbps (Host StreamConfig)", $0) } ?? "不可用（Host 未提供）"
+        return [
+            "transport=\(s.transport)",
+            "host=\(s.hostName ?? "不可用")",
+            "requested_resolution=\(s.requestedResolution)",
+            "negotiated_resolution=\(s.negotiatedResolution ?? "不可用")",
+            "decoded_fps=\(String(format: "%.1f", s.decodedFPS))",
+            "received_fps=\(String(format: "%.1f", s.receivedFPS))",
+            "decode_latency=\(latency)",
+            "frames_dropped=\(s.framesDropped) (assembler)",
+            "bitrate=\(bitrate)",
+            "quality=\(s.qualityDescription)",
+            "auto_quality_events=\(s.autoQualityEvents.count)"
+        ].joined(separator: "\n")
     }
 
     // MARK: - Teardown
@@ -595,6 +847,7 @@ final class EMConnectionController {
         assembler = nil
         decoder = nil
         streamConfig = nil
+        hostName = nil
         activeTransport = .none
         pointerOverlay.reset()
     }
@@ -611,6 +864,7 @@ final class EMConnectionController {
         assembler = nil
         decoder = nil
         streamConfig = nil
+        hostName = nil
         activeTransport = .none
         pointerOverlay.reset()
         state = newState
@@ -620,6 +874,8 @@ final class EMConnectionController {
     }
 
     func disconnect(notify: Bool = true) {
+        userDisconnected = true
+        cancelReconnect()
         let wasUSB = activeTransport == .usb
         stopSession(sendBye: true)
         if wasUSB {

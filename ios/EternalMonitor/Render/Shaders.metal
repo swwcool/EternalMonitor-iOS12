@@ -4,6 +4,7 @@ using namespace metal;
 struct DisplayUniforms {
     float2 scale;        // aspect-fit or aspect-fill scale applied to the fullscreen quad
     uint   matrixIndex;  // 0 = BT.709, 1 = BT.601 (video range)
+    float  sharpen;      // 0 = off, up to ~0.55 unsharp-mask amount on luma (4.7 picture quality)
 };
 
 struct VertexOut {
@@ -46,6 +47,15 @@ fragment half4 display_fragment(VertexOut in [[stage_in]],
     constexpr sampler s(filter::linear, address::clamp_to_edge);
 
     float y  = lumaTex.sample(s, in.texCoord).r;
+    if (uniforms.sharpen > 0.001) {
+        float2 texel = 1.0 / float2(float(lumaTex.get_width()), float(lumaTex.get_height()));
+        float yl = lumaTex.sample(s, in.texCoord + float2(-texel.x, 0.0)).r;
+        float yr = lumaTex.sample(s, in.texCoord + float2( texel.x, 0.0)).r;
+        float yu = lumaTex.sample(s, in.texCoord + float2(0.0, -texel.y)).r;
+        float yd = lumaTex.sample(s, in.texCoord + float2(0.0,  texel.y)).r;
+        float average = 0.25 * (yl + yr + yu + yd);
+        y = saturate(y + uniforms.sharpen * (y - average));
+    }
     float2 cbcr = chromaTex.sample(s, in.texCoord).rg;
 
     // Expand video range: Y [16/255, 235/255] → [0,1]; chroma centered at 128/255.

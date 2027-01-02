@@ -177,8 +177,8 @@ private struct PointerTextures {
 private struct DisplayUniforms {
     var scale: SIMD2<Float>
     var matrixIndex: UInt32
-    // std140-ish padding so the struct matches the Metal-side layout.
-    var _padding: UInt32 = 0
+    /// Unsharp-mask amount on luma; 0 disables the extra taps.
+    var sharpen: Float = 0
 }
 
 final class MetalRenderer {
@@ -192,6 +192,8 @@ final class MetalRenderer {
     private var currentFrame: FrameTextures?
     /// Read on the main thread, where the paused MTKView draws.
     var pictureFit: PictureFit = .fit
+    /// Luma sharpening amount (4.7 picture quality). 0 = original look.
+    var sharpen: Float = 0
     #if DEBUG
     /// Tests: runs at the start of each later draw's completion handler, on
     /// Metal's thread, to hold the handler past the renderer's teardown.
@@ -283,7 +285,8 @@ final class MetalRenderer {
                 video: CGSize(width: frame.width, height: frame.height),
                 drawable: view.drawableSize
             ),
-            matrixIndex: frame.matrixIndex
+            matrixIndex: frame.matrixIndex,
+            sharpen: sharpen
         )
 
         encoder.setRenderPipelineState(pipelineState)

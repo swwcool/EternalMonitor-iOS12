@@ -22,6 +22,14 @@ final class EMVideoView: UIView, MTKViewDelegate {
         }
     }
 
+    /// Luma sharpening from the picture-quality setting (0 = off).
+    var sharpenAmount: Float = 0 {
+        didSet {
+            renderer?.sharpen = sharpenAmount
+            mtkView.setNeedsDisplay()
+        }
+    }
+
     init(frameSlot: FrameSlot, pointer: PointerOverlay? = nil) {
         self.frameSlot = frameSlot
         self.pointer = pointer
@@ -41,6 +49,7 @@ final class EMVideoView: UIView, MTKViewDelegate {
             mtkView.device = device
             let renderer = MetalRenderer(device: device, view: mtkView)
             renderer.pictureFit = pictureFit
+            renderer.sharpen = sharpenAmount
             self.renderer = renderer
             mtkView.delegate = self
         } else {

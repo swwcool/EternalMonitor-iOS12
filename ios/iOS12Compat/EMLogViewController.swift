@@ -8,6 +8,8 @@ import UIKit
 final class EMLogViewController: UIViewController {
     private let textView = UITextView()
 
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { EMSettings.orientation.mask }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "诊断日志"

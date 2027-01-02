@@ -74,6 +74,16 @@ enum EMQualityMode: String, CaseIterable {
         }
     }
 
+    /// One step up for stable recovery; nil at the ceiling.
+    var nextHigher: EMQualityMode? {
+        switch self {
+        case .smooth: return .hd
+        case .hd: return .ultra
+        case .ultra: return .native
+        case .native: return nil
+        }
+    }
+
     /// H.264 macroblock count (16x16) for this frame size.
     var macroblocks: Int {
         let w = (Int(width) + 15) / 16

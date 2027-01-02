@@ -1,57 +1,81 @@
 import UIKit
 
-/// iOS 12 connection screen plus immersive full-screen video mode.
+/// EternalMonitor 4.7 main screen + immersive landscape full-screen mode.
 ///
-/// Layout: the video view always fills the whole window behind everything.
-/// A dark setup panel (Wi-Fi discovery/connect, USB entry/status, quality
-/// selector) covers it until a session is connected. On connection the app
-/// enters immersive mode: setup panel and status bar are hidden, the video
-/// fills the screen, and a tap reveals a control bar that auto-hides after
-/// 3 seconds. Hiding UI never stops the controller, USBListener or UDPReceiver.
+/// The video view always fills the window behind everything. A compact setup
+/// card (Wi-Fi entry, USB entry, last host, quality summary, settings and
+/// diagnostics entries) covers it until a session connects. On connection the
+/// app enters landscape immersive mode: setup card and status bar hide, the
+/// video fills the screen, and a tap shows the floating control bar (transport,
+/// Host, Host-negotiated resolution, fps, brightness slider, log, exit
+/// fullscreen, disconnect) which auto-hides after the configured delay.
+/// Hiding UI never stops the controller, USBListener or UDPReceiver.
 final class CompatViewController: UIViewController, UITextFieldDelegate {
-    // Setup panel controls (kept intact; only hidden while immersive).
+    // Setup card.
     private let setupPanel = UIView()
+    private let panelStack = UIStackView()
+    private let titleLabel = UILabel()
     private let statusLabel = UILabel()
+    private let lastHostLabel = UILabel()
+    private let lastHostButton = UIButton(type: .system)
     private let hostField = UITextField()
     private let scanButton = UIButton(type: .system)
     private let connectButton = UIButton(type: .system)
     private let discoveredLabel = UILabel()
     private let usbStatusLabel = UILabel()
     private let usbButton = UIButton(type: .system)
-    private let qualityTitleLabel = UILabel()
-    private let qualityControl = UISegmentedControl(items: EMQualityMode.allCases.map { $0.title as Any })
-    private let qualityHintLabel = UILabel()
-    private let fullscreenButton = UIButton(type: .system)
+    private let qualitySummaryLabel = UILabel()
+    private let settingsButton = UIButton(type: .system)
+    private let diagnosticsButton = UIButton(type: .system)
     private let logButton = UIButton(type: .system)
+    private let fullscreenButton = UIButton(type: .system)
 
-    // Immersive overlay control bar.
+    // Floating control bar (immersive).
     private let overlayBar = UIView()
     private let overlayTransportLabel = UILabel()
     private let overlayDetailLabel = UILabel()
-    private let overlayExitButton = UIButton(type: .system)
     private let overlayLogButton = UIButton(type: .system)
+    private let overlayExitButton = UIButton(type: .system)
     private let overlayDisconnectButton = UIButton(type: .system)
+    private let brightnessTitleLabel = UILabel()
+    private let brightnessSlider = UISlider()
+
+    // Optional performance HUD.
+    private let hudContainer = UIView()
+    private let hudLabel = UILabel()
 
     private let controller = EMConnectionController()
     private lazy var videoView = EMVideoView(frameSlot: controller.frameSlot, pointer: controller.pointerOverlay)
     private let discovery = EMHostDiscovery()
+    private let brightness = EMBrightnessController()
 
     private var isImmersive = false
     /// The user pressed "退出全屏" for this session; do not auto re-enter
     /// until they ask for full screen again or reconnect.
     private var userExitedFullscreen = false
     private var overlayHideWork: DispatchWorkItem?
+    private var hudTimer: Timer?
+    private var appliedOrientation: EMScreenOrientation?
+    private var lastAppliedResolution = EMSettings.resolution
+    private var lastAppliedFPS = EMSettings.frameRate
+    private var lastAppliedPicture = EMSettings.pictureQuality
+    private var didAutoConnect = false
 
     deinit {
         overlayHideWork?.cancel()
+        hudTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
-    // MARK: - Status bar / home indicator
+    // MARK: - Status bar / orientation
 
     override var prefersStatusBarHidden: Bool { isImmersive }
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
     override var prefersHomeIndicatorAutoHidden: Bool { isImmersive }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { EMSettings.orientation.mask }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        EMSettings.orientation.interfaceOrientation
+    }
 
     // MARK: - Lifecycle
 
@@ -61,15 +85,8 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         buildUI()
         wireController()
         wireDiscovery()
-
-        let checks = EMSelfCheck.runAll()
-        let passed = checks.filter { $0.passed }.count
-        statusLabel.text = "就绪 · 自检 \(passed)/\(checks.count) · H.264 · 30fps · 画质 \(EMQualityMode.current.displayName)"
-
-        if let saved = UserDefaults.standard.string(forKey: "ios12.lastHost"), !saved.isEmpty {
-            hostField.text = saved
-        }
-        syncQualitySelection()
+        applySettings(initial: true)
+        applyOrientationIfNeeded(force: true)
         discovery.start()
 
         NotificationCenter.default.addObserver(
@@ -85,14 +102,13 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             object: nil
         )
 
-        // Automation hooks: EM_AUTOCONNECT=host:port connects over Wi-Fi
-        // immediately; EM_USB_AUTOCONNECT=1 starts the USB listener at launch.
+        // Automation hooks (kept from earlier stages).
         if ProcessInfo.processInfo.environment["EM_USB_AUTOCONNECT"] == "1" {
             controller.connectUSB()
         }
         if let target = ProcessInfo.processInfo.environment["EM_AUTOCONNECT"], !target.isEmpty {
             hostField.text = target
-            connectTapped()
+            connect()
         }
     }
 
@@ -118,17 +134,69 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
 
         buildSetupPanel()
         buildOverlayBar()
+        buildHUD()
+    }
+
+    private func makeRow(_ views: [UIView]) -> UIStackView {
+        let row = UIStackView(arrangedSubviews: views)
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 8
+        return row
+    }
+
+    private func styleActionButton(_ button: UIButton, _ title: String, color: UIColor) {
+        button.setTitle(title, for: .normal)
+        button.setTitleColor(color, for: .normal)
+        button.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
     }
 
     private func buildSetupPanel() {
-        setupPanel.backgroundColor = UIColor(red: 0.024, green: 0.027, blue: 0.031, alpha: 1)
+        setupPanel.backgroundColor = UIColor(red: 0.045, green: 0.05, blue: 0.058, alpha: 0.97)
+        setupPanel.layer.cornerRadius = 14
+        setupPanel.layer.borderWidth = 1
+        setupPanel.layer.borderColor = UIColor(white: 1, alpha: 0.1).cgColor
         setupPanel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(setupPanel)
 
-        statusLabel.textColor = UIColor(white: 0.92, alpha: 1)
-        statusLabel.font = UIFont.systemFont(ofSize: 14, weight: .medium)
+        panelStack.axis = .vertical
+        panelStack.spacing = 8
+        panelStack.alignment = .fill
+        panelStack.translatesAutoresizingMaskIntoConstraints = false
+        setupPanel.addSubview(panelStack)
+
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            setupPanel.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            setupPanel.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor, constant: 12),
+            setupPanel.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
+            setupPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 700),
+            setupPanel.widthAnchor.constraint(equalTo: guide.widthAnchor, multiplier: 0.86, priority: UILayoutPriority(500)),
+            setupPanel.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 16),
+            setupPanel.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -16),
+            setupPanel.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor, constant: -12),
+
+            panelStack.topAnchor.constraint(equalTo: setupPanel.topAnchor, constant: 14),
+            panelStack.leadingAnchor.constraint(equalTo: setupPanel.leadingAnchor, constant: 14),
+            panelStack.trailingAnchor.constraint(equalTo: setupPanel.trailingAnchor, constant: -14),
+            panelStack.bottomAnchor.constraint(equalTo: setupPanel.bottomAnchor, constant: -14)
+        ])
+
+        titleLabel.text = "EternalMonitor · iPad 副屏"
+        titleLabel.textColor = UIColor(white: 0.96, alpha: 1)
+        titleLabel.font = UIFont.systemFont(ofSize: 17, weight: .bold)
+
+        statusLabel.textColor = UIColor(white: 0.86, alpha: 1)
+        statusLabel.font = UIFont.systemFont(ofSize: 13, weight: .medium)
         statusLabel.numberOfLines = 2
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        lastHostLabel.textColor = UIColor(white: 0.68, alpha: 1)
+        lastHostLabel.font = UIFont.systemFont(ofSize: 12)
+        lastHostLabel.numberOfLines = 1
+        lastHostLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        styleActionButton(lastHostButton, "连接上次", color: UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 1))
+        lastHostButton.addTarget(self, action: #selector(lastHostTapped), for: .touchUpInside)
+        lastHostButton.setContentHuggingPriority(.required, for: .horizontal)
 
         hostField.textColor = UIColor(white: 0.92, alpha: 1)
         hostField.backgroundColor = UIColor(white: 0.12, alpha: 1)
@@ -140,131 +208,67 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         hostField.delegate = self
         hostField.placeholder = "Windows 电脑 IP（如 192.168.1.10 或 ip:port）"
         hostField.translatesAutoresizingMaskIntoConstraints = false
+        hostField.heightAnchor.constraint(equalToConstant: 36).isActive = true
         hostField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
         hostField.leftViewMode = .always
 
-        scanButton.setTitle("扫描局域网", for: .normal)
-        scanButton.setTitleColor(UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 1), for: .normal)
-        scanButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        styleActionButton(scanButton, "扫描局域网", color: UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 1))
         scanButton.addTarget(self, action: #selector(scanTapped), for: .touchUpInside)
-        scanButton.translatesAutoresizingMaskIntoConstraints = false
+        scanButton.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        scanButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        connectButton.setTitle("连接", for: .normal)
-        connectButton.setTitleColor(UIColor(red: 0.45, green: 0.9, blue: 0.65, alpha: 1), for: .normal)
+        styleActionButton(connectButton, "连接", color: UIColor(red: 0.45, green: 0.9, blue: 0.65, alpha: 1))
         connectButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
         connectButton.addTarget(self, action: #selector(connectTapped), for: .touchUpInside)
-        connectButton.translatesAutoresizingMaskIntoConstraints = false
+        connectButton.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        connectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        discoveredLabel.textColor = UIColor(white: 0.65, alpha: 1)
+        discoveredLabel.textColor = UIColor(white: 0.62, alpha: 1)
         discoveredLabel.font = UIFont.systemFont(ofSize: 12)
         discoveredLabel.numberOfLines = 2
-        discoveredLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        usbStatusLabel.textColor = UIColor(white: 0.78, alpha: 1)
+        usbStatusLabel.textColor = UIColor(white: 0.8, alpha: 1)
         usbStatusLabel.font = UIFont.systemFont(ofSize: 12, weight: .medium)
         usbStatusLabel.numberOfLines = 2
         usbStatusLabel.text = "USB 未启用"
-        usbStatusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        usbButton.setTitle("USB 连接", for: .normal)
-        usbButton.setTitleColor(UIColor(red: 1.0, green: 0.78, blue: 0.42, alpha: 1), for: .normal)
-        usbButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        usbStatusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        styleActionButton(usbButton, "USB 连接", color: UIColor(red: 1.0, green: 0.78, blue: 0.42, alpha: 1))
         usbButton.addTarget(self, action: #selector(usbTapped), for: .touchUpInside)
-        usbButton.translatesAutoresizingMaskIntoConstraints = false
+        usbButton.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        usbButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        qualityTitleLabel.text = "画质"
-        qualityTitleLabel.textColor = UIColor(white: 0.78, alpha: 1)
-        qualityTitleLabel.font = UIFont.systemFont(ofSize: 13, weight: .medium)
-        qualityTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        qualitySummaryLabel.textColor = UIColor(white: 0.78, alpha: 1)
+        qualitySummaryLabel.font = UIFont.systemFont(ofSize: 12)
+        qualitySummaryLabel.numberOfLines = 2
 
-        qualityControl.selectedSegmentIndex = 0
-        qualityControl.tintColor = UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 1)
-        qualityControl.addTarget(self, action: #selector(qualityChanged), for: .valueChanged)
-        qualityControl.translatesAutoresizingMaskIntoConstraints = false
-
-        qualityHintLabel.textColor = UIColor(white: 0.62, alpha: 1)
-        qualityHintLabel.font = UIFont.systemFont(ofSize: 11)
-        qualityHintLabel.numberOfLines = 2
-        qualityHintLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        fullscreenButton.setTitle("全屏显示", for: .normal)
-        fullscreenButton.setTitleColor(UIColor(red: 0.45, green: 0.9, blue: 0.65, alpha: 1), for: .normal)
-        fullscreenButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        styleActionButton(settingsButton, "设置", color: UIColor(white: 0.88, alpha: 1))
+        settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
+        settingsButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        styleActionButton(diagnosticsButton, "诊断", color: UIColor(white: 0.88, alpha: 1))
+        diagnosticsButton.addTarget(self, action: #selector(diagnosticsTapped), for: .touchUpInside)
+        diagnosticsButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        styleActionButton(logButton, "日志", color: UIColor(white: 0.78, alpha: 1))
+        logButton.addTarget(self, action: #selector(logTapped), for: .touchUpInside)
+        logButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        styleActionButton(fullscreenButton, "全屏显示", color: UIColor(red: 0.45, green: 0.9, blue: 0.65, alpha: 1))
         fullscreenButton.addTarget(self, action: #selector(fullscreenTapped), for: .touchUpInside)
         fullscreenButton.isHidden = true
-        fullscreenButton.translatesAutoresizingMaskIntoConstraints = false
+        fullscreenButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
 
-        logButton.setTitle("诊断日志", for: .normal)
-        logButton.setTitleColor(UIColor(white: 0.75, alpha: 1), for: .normal)
-        logButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-        logButton.addTarget(self, action: #selector(logTapped), for: .touchUpInside)
-        logButton.translatesAutoresizingMaskIntoConstraints = false
+        let actionsRow = makeRow([settingsButton, diagnosticsButton, logButton, UIView(), fullscreenButton])
 
-        [statusLabel, hostField, scanButton, connectButton, discoveredLabel,
-         usbStatusLabel, usbButton, qualityTitleLabel, qualityControl,
-         qualityHintLabel, fullscreenButton, logButton].forEach { setupPanel.addSubview($0) }
-
-        let guide = setupPanel.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            setupPanel.topAnchor.constraint(equalTo: view.topAnchor),
-            setupPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            setupPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            statusLabel.topAnchor.constraint(equalTo: guide.topAnchor, constant: 10),
-            statusLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            statusLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-
-            hostField.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 8),
-            hostField.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            hostField.heightAnchor.constraint(equalToConstant: 36),
-
-            scanButton.centerYAnchor.constraint(equalTo: hostField.centerYAnchor),
-            scanButton.leadingAnchor.constraint(equalTo: hostField.trailingAnchor, constant: 8),
-            scanButton.widthAnchor.constraint(equalToConstant: 88),
-
-            connectButton.centerYAnchor.constraint(equalTo: hostField.centerYAnchor),
-            connectButton.leadingAnchor.constraint(equalTo: scanButton.trailingAnchor, constant: 8),
-            connectButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-            connectButton.widthAnchor.constraint(equalToConstant: 64),
-
-            discoveredLabel.topAnchor.constraint(equalTo: hostField.bottomAnchor, constant: 4),
-            discoveredLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            discoveredLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-
-            usbButton.topAnchor.constraint(equalTo: discoveredLabel.bottomAnchor, constant: 6),
-            usbButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-            usbButton.widthAnchor.constraint(equalToConstant: 96),
-            usbButton.heightAnchor.constraint(equalToConstant: 32),
-
-            usbStatusLabel.centerYAnchor.constraint(equalTo: usbButton.centerYAnchor),
-            usbStatusLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            usbStatusLabel.trailingAnchor.constraint(equalTo: usbButton.leadingAnchor, constant: -8),
-
-            qualityTitleLabel.topAnchor.constraint(equalTo: usbButton.bottomAnchor, constant: 10),
-            qualityTitleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-
-            qualityControl.centerYAnchor.constraint(equalTo: qualityTitleLabel.centerYAnchor),
-            qualityControl.leadingAnchor.constraint(equalTo: qualityTitleLabel.trailingAnchor, constant: 8),
-            qualityControl.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-
-            qualityHintLabel.topAnchor.constraint(equalTo: qualityControl.bottomAnchor, constant: 6),
-            qualityHintLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            qualityHintLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-
-            fullscreenButton.topAnchor.constraint(equalTo: qualityHintLabel.bottomAnchor, constant: 6),
-            fullscreenButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-            fullscreenButton.heightAnchor.constraint(equalToConstant: 32),
-
-            logButton.centerYAnchor.constraint(equalTo: fullscreenButton.centerYAnchor),
-            logButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
-            logButton.heightAnchor.constraint(equalToConstant: 32),
-
-            setupPanel.bottomAnchor.constraint(equalTo: fullscreenButton.bottomAnchor, constant: 10)
-        ])
+        panelStack.addArrangedSubview(titleLabel)
+        panelStack.addArrangedSubview(statusLabel)
+        panelStack.addArrangedSubview(makeRow([lastHostLabel, lastHostButton]))
+        panelStack.addArrangedSubview(makeRow([hostField, scanButton, connectButton]))
+        panelStack.addArrangedSubview(discoveredLabel)
+        panelStack.addArrangedSubview(makeRow([usbStatusLabel, usbButton]))
+        panelStack.addArrangedSubview(qualitySummaryLabel)
+        panelStack.addArrangedSubview(actionsRow)
     }
 
     private func buildOverlayBar() {
-        overlayBar.backgroundColor = UIColor(white: 0.04, alpha: 0.84)
+        overlayBar.backgroundColor = UIColor(white: 0.04, alpha: 0.86)
         overlayBar.layer.cornerRadius = 10
         overlayBar.layer.borderWidth = 1
         overlayBar.layer.borderColor = UIColor(white: 1, alpha: 0.12).cgColor
@@ -275,39 +279,33 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
 
         overlayTransportLabel.textColor = UIColor(white: 0.95, alpha: 1)
         overlayTransportLabel.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        overlayTransportLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         overlayDetailLabel.textColor = UIColor(white: 0.78, alpha: 1)
         overlayDetailLabel.font = UIFont.systemFont(ofSize: 12)
         overlayDetailLabel.numberOfLines = 2
-        overlayTransportLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         overlayDetailLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        overlayExitButton.setTitle("退出全屏", for: .normal)
-        overlayExitButton.setTitleColor(UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 1), for: .normal)
-        overlayExitButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        styleActionButton(overlayExitButton, "退出全屏", color: UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 1))
         overlayExitButton.addTarget(self, action: #selector(overlayExitTapped), for: .touchUpInside)
-
-        overlayLogButton.setTitle("日志", for: .normal)
-        overlayLogButton.setTitleColor(UIColor(white: 0.78, alpha: 1), for: .normal)
-        overlayLogButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        styleActionButton(overlayLogButton, "日志", color: UIColor(white: 0.78, alpha: 1))
         overlayLogButton.addTarget(self, action: #selector(overlayLogTapped), for: .touchUpInside)
-
-        overlayDisconnectButton.setTitle("断开连接", for: .normal)
-        overlayDisconnectButton.setTitleColor(UIColor(red: 1.0, green: 0.45, blue: 0.42, alpha: 1), for: .normal)
-        overlayDisconnectButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        styleActionButton(overlayDisconnectButton, "断开连接", color: UIColor(red: 1.0, green: 0.45, blue: 0.42, alpha: 1))
         overlayDisconnectButton.addTarget(self, action: #selector(overlayDisconnectTapped), for: .touchUpInside)
 
-        let row1 = UIStackView(arrangedSubviews: [overlayTransportLabel, overlayLogButton, overlayExitButton])
-        row1.axis = .horizontal
-        row1.alignment = .center
-        row1.spacing = 10
+        brightnessTitleLabel.text = "亮度"
+        brightnessTitleLabel.textColor = UIColor(white: 0.78, alpha: 1)
+        brightnessTitleLabel.font = UIFont.systemFont(ofSize: 12)
+        brightnessTitleLabel.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        brightnessSlider.minimumValue = 0
+        brightnessSlider.maximumValue = 1
+        brightnessSlider.addTarget(self, action: #selector(brightnessChanged), for: .valueChanged)
 
-        let row2 = UIStackView(arrangedSubviews: [overlayDetailLabel, overlayDisconnectButton])
-        row2.axis = .horizontal
-        row2.alignment = .center
-        row2.spacing = 10
+        let row1 = makeRow([overlayTransportLabel, overlayLogButton, overlayExitButton])
+        let row2 = makeRow([overlayDetailLabel, overlayDisconnectButton])
+        let row3 = makeRow([brightnessTitleLabel, brightnessSlider])
 
-        let stack = UIStackView(arrangedSubviews: [row1, row2])
+        let stack = UIStackView(arrangedSubviews: [row1, row2, row3])
         stack.axis = .vertical
         stack.alignment = .fill
         stack.spacing = 6
@@ -319,11 +317,35 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             overlayBar.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
             overlayBar.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
             overlayBar.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
-
             stack.topAnchor.constraint(equalTo: overlayBar.topAnchor, constant: 10),
             stack.leadingAnchor.constraint(equalTo: overlayBar.leadingAnchor, constant: 12),
             stack.trailingAnchor.constraint(equalTo: overlayBar.trailingAnchor, constant: -12),
             stack.bottomAnchor.constraint(equalTo: overlayBar.bottomAnchor, constant: -10)
+        ])
+    }
+
+    private func buildHUD() {
+        hudContainer.backgroundColor = UIColor(white: 0.03, alpha: 0.72)
+        hudContainer.layer.cornerRadius = 8
+        hudContainer.isHidden = true
+        hudContainer.isUserInteractionEnabled = false
+        hudContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hudContainer)
+
+        hudLabel.textColor = UIColor(white: 0.9, alpha: 1)
+        hudLabel.font = UIFont(name: "Menlo", size: 11) ?? UIFont.systemFont(ofSize: 11)
+        hudLabel.numberOfLines = 0
+        hudLabel.translatesAutoresizingMaskIntoConstraints = false
+        hudContainer.addSubview(hudLabel)
+
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            hudContainer.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
+            hudContainer.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12),
+            hudLabel.topAnchor.constraint(equalTo: hudContainer.topAnchor, constant: 6),
+            hudLabel.bottomAnchor.constraint(equalTo: hudContainer.bottomAnchor, constant: -6),
+            hudLabel.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor, constant: 8),
+            hudLabel.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor, constant: -8)
         ])
     }
 
@@ -339,6 +361,8 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
                 self.userExitedFullscreen = false
                 self.leaveImmersive(showSetup: true)
                 self.fullscreenButton.isHidden = true
+                self.brightness.restoreOnDisconnect()
+                self.applyIdleTimer()
             case .connecting(let message):
                 self.statusLabel.text = message
                 self.connectButton.setTitle("断开", for: .normal)
@@ -346,18 +370,18 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
                     self.leaveImmersive(showSetup: true)
                 }
                 self.fullscreenButton.isHidden = true
+                self.applyIdleTimer()
             case .connected(let host, let fps):
-                if let config = self.controller.streamConfig {
-                    self.statusLabel.text = "已连接 \(host) · Host 协商 \(config.width)×\(config.height) · H.264 · \(fps) fps"
-                } else {
-                    self.statusLabel.text = "已连接 \(host) · 等待 Host 协商分辨率 · H.264 · \(fps) fps"
-                }
+                self.statusLabel.text = self.connectedStatusText(host: host, fps: fps)
                 self.connectButton.setTitle("断开", for: .normal)
-                if self.userExitedFullscreen {
-                    self.fullscreenButton.isHidden = false
-                } else {
+                self.brightness.beginSession()
+                self.brightnessSlider.value = Float(UIScreen.main.brightness)
+                if EMSettings.autoFullscreen, !self.userExitedFullscreen {
                     self.enterImmersiveIfNeeded()
+                } else {
+                    self.fullscreenButton.isHidden = false
                 }
+                self.applyIdleTimer()
                 if self.isImmersive {
                     self.updateOverlayText()
                 }
@@ -367,6 +391,8 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
                 self.userExitedFullscreen = false
                 self.leaveImmersive(showSetup: true)
                 self.fullscreenButton.isHidden = true
+                self.brightness.restoreOnDisconnect()
+                self.applyIdleTimer()
             }
         }
         controller.onUSBStateChange = { [weak self] state in
@@ -401,12 +427,20 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         controller.onStreamConfigChange = { [weak self] config in
             guard let self else { return }
             if case .connected(let host, let fps) = self.controller.state {
-                self.statusLabel.text = "已连接 \(host) · Host 协商 \(config.width)×\(config.height) · H.264 · \(fps) fps"
+                self.statusLabel.text = self.connectedStatusText(host: host, fps: fps)
             }
             if self.isImmersive {
                 self.updateOverlayText()
             }
+            self.updateHUD()
         }
+    }
+
+    private func connectedStatusText(host: String, fps: UInt16) -> String {
+        if let config = controller.streamConfig {
+            return "已连接 \(host) · Host 协商 \(config.width)×\(config.height) · H.264 · \(fps) fps"
+        }
+        return "已连接 \(host) · 等待 Host 协商分辨率 · H.264 · \(fps) fps"
     }
 
     private func wireDiscovery() {
@@ -427,10 +461,96 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         }
     }
 
+    // MARK: - Settings application
+
+    private func applySettings(initial: Bool = false) {
+        let resolution = EMSettings.resolution
+        let fps = EMSettings.frameRate
+        let picture = EMSettings.pictureQuality
+        let qualityChanged = resolution != lastAppliedResolution || fps != lastAppliedFPS || picture != lastAppliedPicture
+        lastAppliedResolution = resolution
+        lastAppliedFPS = fps
+        lastAppliedPicture = picture
+
+        videoView.pictureFit = EMSettings.fitMode.pictureFit
+        videoView.sharpenAmount = picture.sharpen
+        updateQualitySummary()
+        updateLastHostLabel()
+        applyOrientationIfNeeded(force: initial)
+        applyIdleTimer()
+        updateHUDVisibility()
+        if !initial, qualityChanged, controller.activeTransport != .none {
+            controller.noteManualQualityChange()
+        }
+
+        // USB auto listen: start at launch/foreground when enabled; stop only
+        // when idle (never tear down an active USB session from here).
+        if EMSettings.usbAutoListen {
+            if !controller.isUSBEnabled {
+                controller.connectUSB()
+            }
+        } else if controller.isUSBEnabled, controller.activeTransport != .usb {
+            controller.stopUSB()
+        }
+
+        // Optional Wi-Fi auto connect (once per launch).
+        if !didAutoConnect, EMSettings.wifiAutoConnect, let last = EMSettings.lastHost, !last.isUSB {
+            didAutoConnect = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self, self.controller.activeTransport == .none, !self.controller.isUSBEnabled else { return }
+                self.hostField.text = "\(last.host):\(last.port)"
+                self.connect()
+            }
+        } else if EMSettings.wifiAutoConnect {
+            didAutoConnect = true
+        }
+    }
+
+    private func updateQualitySummary() {
+        let resolution = EMSettings.resolution
+        var text = "当前画质 \(resolution.displayName) · \(EMSettings.frameRate.rawValue)fps · \(EMSettings.pictureQuality.title) · \(EMSettings.fitMode.title)"
+        if resolution == .native {
+            text += " · 原生为实验项"
+        }
+        if controller.activeTransport != .none {
+            text += " · 下次连接生效"
+        }
+        qualitySummaryLabel.text = text
+    }
+
+    private func updateLastHostLabel() {
+        if let last = EMSettings.lastHost {
+            let name = last.name.isEmpty ? "未知电脑" : last.name
+            let where_ = last.isUSB ? "USB" : "\(last.host):\(last.port)"
+            lastHostLabel.text = "上次连接：\(name) · \(where_)"
+            lastHostButton.isHidden = false
+        } else {
+            lastHostLabel.text = "上次连接：无"
+            lastHostButton.isHidden = true
+        }
+    }
+
+    private func applyOrientationIfNeeded(force: Bool) {
+        let wanted = EMSettings.orientation
+        guard force || appliedOrientation != wanted else { return }
+        appliedOrientation = wanted
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            UIDevice.current.setValue(NSNumber(value: wanted.interfaceOrientation.rawValue), forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+
+    private func applyIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = controller.activeTransport != .none && EMSettings.keepAwake
+    }
+
     // MARK: - Immersive full-screen mode
 
-    private func enterImmersiveIfNeeded() {
-        guard controller.activeTransport != .none, !isImmersive, !userExitedFullscreen else { return }
+    private func enterImmersiveIfNeeded(force: Bool = false) {
+        guard controller.activeTransport != .none, !isImmersive else { return }
+        if !force, userExitedFullscreen || !EMSettings.autoFullscreen { return }
         isImmersive = true
         setupPanel.isHidden = true
         overlayBar.isHidden = true
@@ -438,9 +558,10 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         overlayHideWork?.cancel()
         overlayHideWork = nil
         fullscreenButton.isHidden = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        applyIdleTimer()
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
+        updateHUDVisibility()
         SupportDiagnostics.shared.record("info", "ui", "entered immersive fullscreen")
     }
 
@@ -451,9 +572,10 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         isImmersive = false
         overlayBar.isHidden = true
         overlayBar.alpha = 0
-        UIApplication.shared.isIdleTimerDisabled = false
+        updateHUDVisibility()
         if showSetup {
             setupPanel.isHidden = false
+            fullscreenButton.isHidden = controller.activeTransport == .none
         }
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
@@ -470,15 +592,17 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
     private func showOverlayTemporarily() {
         guard isImmersive else { return }
         updateOverlayText()
+        brightnessSlider.value = Float(UIScreen.main.brightness)
         overlayBar.isHidden = false
         overlayBar.alpha = 1
         view.bringSubviewToFront(overlayBar)
         scheduleOverlayHide()
     }
 
-    /// Control bar hides after 3 seconds without interaction.
+    /// Control bar hides after the configured delay without interaction.
     private func scheduleOverlayHide() {
         overlayHideWork?.cancel()
+        let delay = EMSettings.overlayHideSeconds
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isImmersive else { return }
             UIView.animate(withDuration: 0.2, animations: {
@@ -490,7 +614,7 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             })
         }
         overlayHideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func updateOverlayText() {
@@ -520,6 +644,35 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         overlayDetailLabel.text = parts.joined(separator: " · ")
     }
 
+    // MARK: - HUD
+
+    private func updateHUDVisibility() {
+        let show = isImmersive && EMSettings.showPerformanceHUD
+        hudContainer.isHidden = !show
+        if show {
+            updateHUD()
+            if hudTimer == nil {
+                hudTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    self?.updateHUD()
+                }
+            }
+        } else {
+            hudTimer?.invalidate()
+            hudTimer = nil
+        }
+    }
+
+    private func updateHUD() {
+        guard !hudContainer.isHidden else { return }
+        let s = controller.performanceSnapshot()
+        let res = s.negotiatedResolution ?? "未协商"
+        let bitrate = s.bitrateMbps.map { String(format: "%.1fM", $0) } ?? "码率不可用"
+        let latency = s.decodeLatencyMs.map { String(format: "%.0fms", $0) } ?? "延迟不可用"
+        hudLabel.text = "\(s.transport) · \(s.hostName ?? "-") · \(res)\n解码 \(String(format: "%.1f", s.decodedFPS))fps · 接收 \(String(format: "%.1f", s.receivedFPS))fps · \(latency)\n\(bitrate) · 丢帧 \(s.framesDropped) · \(s.qualityDescription)"
+    }
+
+    // MARK: - Actions
+
     @objc private func logTapped() {
         presentLogViewer()
     }
@@ -530,12 +683,35 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func presentLogViewer() {
-        let nav = UINavigationController(rootViewController: EMLogViewController())
+        present(EMNavController(rootViewController: EMLogViewController()), animated: true)
+    }
+
+    @objc private func settingsTapped() {
+        let settings = EMSettingsViewController()
+        settings.onSettingsChanged = { [weak self] in
+            self?.applySettings()
+        }
+        settings.performanceTextProvider = { [weak self] in
+            self?.controller.performanceText() ?? ""
+        }
+        settings.brightnessValueProvider = { UIScreen.main.brightness }
+        settings.brightnessSetter = { [weak self] value in
+            self?.brightness.setSessionBrightness(value)
+        }
+        let nav = EMNavController(rootViewController: settings)
+        nav.modalPresentationStyle = .fullScreen
+        present(nav, animated: true)
+    }
+
+    @objc private func diagnosticsTapped() {
+        let diagnostics = EMDiagnosticsViewController(controller: controller)
+        let nav = EMNavController(rootViewController: diagnostics)
+        nav.modalPresentationStyle = .fullScreen
         present(nav, animated: true)
     }
 
     @objc private func overlayExitTapped() {
-        // Leave fullscreen but keep the session alive; the setup panel shows
+        // Leave fullscreen but keep the session alive; the setup card shows
         // "全屏显示" to return.
         userExitedFullscreen = true
         leaveImmersive(showSetup: true)
@@ -549,40 +725,13 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
     @objc private func fullscreenTapped() {
         guard controller.activeTransport != .none else { return }
         userExitedFullscreen = false
-        enterImmersiveIfNeeded()
+        enterImmersiveIfNeeded(force: true)
     }
 
-    // MARK: - Quality selection
-
-    private func syncQualitySelection() {
-        if let index = EMQualityMode.allCases.firstIndex(of: EMQualityMode.current) {
-            qualityControl.selectedSegmentIndex = index
-        }
-        updateQualityHint(connected: controller.activeTransport != .none)
+    @objc private func brightnessChanged() {
+        brightness.setSessionBrightness(CGFloat(brightnessSlider.value))
+        scheduleOverlayHide()
     }
-
-    private func updateQualityHint(connected: Bool) {
-        let mode = EMQualityMode.current
-        var text = "当前画质 \(mode.displayName) · 30fps"
-        if mode == .native {
-            text += " · 原生为实验项，A7 硬解可能不支持"
-        }
-        if connected {
-            text += " · 下次连接生效"
-        }
-        qualityHintLabel.text = text
-    }
-
-    @objc private func qualityChanged() {
-        let modes = EMQualityMode.allCases
-        let index = qualityControl.selectedSegmentIndex
-        guard index >= 0, index < modes.count else { return }
-        EMQualityMode.current = modes[index]
-        updateQualityHint(connected: controller.activeTransport != .none)
-        SupportDiagnostics.shared.record("info", "ui", "quality selected \(modes[index].displayName)")
-    }
-
-    // MARK: - Actions
 
     @objc private func scanTapped() {
         discovery.stop()
@@ -598,18 +747,39 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
         }
     }
 
+    @objc private func lastHostTapped() {
+        guard let last = EMSettings.lastHost else { return }
+        if last.isUSB {
+            controller.connectUSB()
+        } else {
+            hostField.text = "\(last.host):\(last.port)"
+            connect()
+        }
+    }
+
     @objc private func appDidEnterBackground() {
         controller.suspendUSB()
+        brightness.restoreOnBackground()
+        if isImmersive {
+            overlayBar.isHidden = true
+            overlayBar.alpha = 0
+        }
     }
 
     @objc private func appWillEnterForeground() {
         controller.resumeUSBListeningIfNeeded()
+        if controller.activeTransport != .none {
+            brightness.reapplyOnForeground()
+        }
         if isImmersive {
             setNeedsStatusBarAppearanceUpdate()
             setNeedsUpdateOfHomeIndicatorAutoHidden()
             overlayBar.isHidden = true
             overlayBar.alpha = 0
+            updateHUDVisibility()
+            updateOverlayText()
         }
+        applyIdleTimer()
     }
 
     @objc private func connectTapped() {
@@ -629,7 +799,6 @@ final class CompatViewController: UIViewController, UITextFieldDelegate {
             statusLabel.text = "请输入电脑 IP，或等待自动发现"
             return
         }
-        UserDefaults.standard.set(raw, forKey: "ios12.lastHost")
         var host = raw
         var port: UInt16 = 9876
         if let colon = raw.lastIndex(of: ":"), let parsed = UInt16(raw[raw.index(after: colon)...]) {
